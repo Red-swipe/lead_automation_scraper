@@ -2,7 +2,7 @@
 Google Maps lead source (Places API New). OPTIONAL: runs only when
 GOOGLE_PLACES_API_KEY exists in .env (the value is never printed).
 
-Caps per run: MAX_TEXT_SEARCHES = 15, MAX_DETAIL_CALLS = 60.
+Caps per run: MAX_TEXT_SEARCHES = 16, MAX_DETAIL_CALLS = 60.
 Area: Islamabad and Rawalpindi academies, schools and coaching centres.
 Rows merge into leads/mentis_leads.xlsx by place URL or phone; existing rows
 are never dropped. Any error is printed and the run continues.
@@ -24,23 +24,21 @@ if sys.platform == "win32":
 
 from dotenv import load_dotenv
 
-from paths import ROOT, ENV_FILE, LEADS_DIR, LEADS_FILE, BACKUP_DIR
+from paths import ROOT, ENV_FILE, LEADS_DIR, LEADS_FILE, BACKUP_DIR, CONFIG_FILE, LOG_DIR
 
 BASE = ROOT
 load_dotenv(ENV_FILE)
 
-MAX_TEXT_SEARCHES = 15
+MAX_TEXT_SEARCHES = 16
 MAX_DETAIL_CALLS = 60
 TIMEOUT = 20
 
-QUERIES = [
-    "academies in Islamabad",
-    "schools in Islamabad",
-    "coaching centres in Islamabad",
-    "academies in Rawalpindi",
-    "schools in Rawalpindi",
-    "coaching centres in Rawalpindi",
-]
+try:
+    _cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    QUERIES = _cfg.get("maps_queries", [])
+except (OSError, json.JSONDecodeError):
+    QUERIES = []
+
 
 TEXT_SEARCH_URL = "https://places.googleapis.com/v1/places:searchText"
 PLACE_DETAILS_URL = "https://places.googleapis.com/v1/places/{place_id}"
@@ -88,15 +86,51 @@ def has_contact(row):
     return bool(str(row.get("Email", "")).strip()) or bool(str(row.get("WhatsApp", "")).strip())
 
 
+def _log_skip(message):
+    LOG_DIR.mkdir(parents=True, exist_ok=True)
+    with (LOG_DIR / "scrape_skips.txt").open("a", encoding="utf-8") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} | {message}\n")
+
+def playwright_search(query):
+    """Read public Maps results; stop on captcha or block pages."""
+    from urllib.parse import quote_plus
+    from playwright.sync_api import sync_playwright
+    url="https://www.google.com/maps/search/"+quote_plus(query)
+    with sync_playwright() as p:
+        browser=p.chromium.launch(headless=True)
+        page=browser.new_page(locale="en-PK")
+        try:
+            page.goto(url,wait_until="domcontentloaded",timeout=25000)
+            page.wait_for_timeout(1800)
+            body=page.locator("body").inner_text(timeout=5000).casefold()
+            if any(term in body for term in ("captcha", "unusual traffic", "verify you are human")):
+                _log_skip(f"Google Maps blocked or captcha; skipped query {query}")
+                return []
+            items=page.locator('a[href*="/maps/place/"]').evaluate_all("""els => els.map(a => ({name:(a.getAttribute('aria-label')||a.innerText||'').trim(),url:a.href,context:(a.closest('[role=article]')?.innerText||'')})).filter(x=>x.name&&x.url)""")
+            out=[];seen=set()
+            for item in items:
+                key=item['url'].split('?')[0]
+                if key in seen:continue
+                seen.add(key)
+                phone=re.search(r"(?:\+?92|0)[0-9 ()-]{8,15}",item.get('context',''))
+                out.append({"id":key,"url":key,"displayName":{"text":item['name']},"nationalPhoneNumber":phone.group(0) if phone else "","websiteUri":"","formattedAddress":""})
+            return out
+        except Exception as exc:
+            _log_skip(f"Google Maps page skipped ({type(exc).__name__}) for query {query}")
+            return []
+        finally:
+            browser.close()
+
 def main():
     print("\nMentis AI - Google Maps leads")
     print("=" * 50)
 
-    if not api_key_present():
-        print("Google Maps: skipped (no key)")
-        return 0
-
-    key = os.environ["GOOGLE_PLACES_API_KEY"].strip()
+    use_playwright = not api_key_present()
+    if use_playwright:
+        print("Google Maps: Places key unavailable; using public Playwright results")
+        key = ""
+    else:
+        key = os.environ["GOOGLE_PLACES_API_KEY"].strip()
     rows = []
     searches = details = 0
     errors = 0
@@ -107,23 +141,27 @@ def main():
             break
         searches += 1
         try:
-            result = search_text(query, key)
+            if use_playwright:
+                places = playwright_search(query)
+            else:
+                result = search_text(query, key)
+                places = result.get("places", []) or []
         except urllib.error.HTTPError as e:
             errors += 1
-            print(f"   [Maps error] '{query}': HTTP {e.code} {e.reason}")
+            print("   Maps request failed; query skipped")
             continue
         except Exception as e:
             errors += 1
-            print(f"   [Maps error] '{query}': {type(e).__name__}: {e}")
+            print("   Maps request failed; query skipped")
             continue
 
-        places = result.get("places", []) or []
-        print(f"Searching: '{query}'... found {len(places)} places")
+        print(f"Search complete: {len(places)} public results")
         for place in places:
             place_id = place.get("id", "")
             name = str((place.get("displayName") or {}).get("text", "")).strip()
             if not place_id or not name:
                 continue
+            source_url = place.get("url") or place_url(place_id)
             phone = place.get("nationalPhoneNumber") or place.get("internationalPhoneNumber") or ""
             website = place.get("websiteUri") or ""
             address = place.get("formattedAddress") or ""
@@ -132,10 +170,15 @@ def main():
                 "Subscribers": 0,
                 "Videos": 0,
                 "Country": "PK",
+                "City": next((c for c in ["Islamabad", "Rawalpindi", "Lahore", "Karachi"] if c.casefold() in str(address).casefold()), ""),
+                "Levels Taught": ", ".join(lvl for lvl in ["O level", "A level", "Matric", "FSc"] if lvl.casefold() in (name + " " + str(address)).casefold()),
+                "Phone": str(phone).strip(),
                 "Email": "",
-                "WhatsApp": str(phone).strip(),
+                "Email Source URL": "",
+                "Source URL": source_url,
+                "WhatsApp": "",
                 "Website": str(website).strip(),
-                "Channel URL": place_url(place_id),
+                "Channel URL": source_url,
                 "Lead Quality": "Warm",
                 "Has Contact Info": "Yes" if (phone or website) else "No",
                 "Description Snippet": str(address)[:300],
@@ -151,6 +194,11 @@ def main():
         return 0
 
     new_df = pd.DataFrame(rows)
+    from lead_dedupe import keep_new_rows
+    old = pd.read_excel(LEADS_FILE) if LEADS_FILE.exists() else None
+    before_dedupe = len(new_df)
+    new_df = keep_new_rows(new_df, old)
+    print(f"Identity dedupe: {before_dedupe - len(new_df)} candidates matched saved history")
     LEADS_DIR.mkdir(exist_ok=True)
 
     added = kept = 0
@@ -184,5 +232,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception as e:
-        print(f"Google Maps: error, continuing ({type(e).__name__}: {e})")
+        print(f"Google Maps: error, continuing ({type(e).__name__})")
         sys.exit(0)

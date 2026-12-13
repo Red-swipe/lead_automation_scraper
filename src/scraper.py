@@ -1,4 +1,5 @@
 import os
+import json
 import re
 import sys
 import time
@@ -10,7 +11,7 @@ if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from dotenv import load_dotenv
-from paths import ENV_FILE, LEADS_DIR, LEADS_FILE, BACKUP_DIR
+from paths import ENV_FILE, LEADS_DIR, LEADS_FILE, BACKUP_DIR, CONFIG_FILE
 load_dotenv(ENV_FILE)
 
 API_KEY = os.environ.get("GOOGLE_API_KEY")
@@ -19,28 +20,11 @@ API_KEY = os.environ.get("GOOGLE_API_KEY")
 # SEARCH KEYWORDS
 # Targeting Pakistani tutors, academies, online educators
 # ============================================================
-SEARCH_QUERIES = [
-    "Pakistan online academy tuition",
-    "O levels tutor Pakistan",
-    "A levels academy Pakistan",
-    "IELTS coaching Pakistan",
-    "online tutor Pakistan paid course",
-    "matric tuition Pakistan",
-    "FSc tutor Pakistan",
-    "online academy Pakistan admission",
-    "Pakistan coaching center",
-    "tutor Pakistan WhatsApp batch",
-    "MDCAT academy Pakistan",
-    "ECAT preparation Pakistan online",
-    "CSS preparation academy Pakistan",
-    "Urdu medium tuition Pakistan",
-    "Cambridge IGCSE tutor Pakistan",
-    "SAT preparation Pakistan online",
-    "Quran tutor online Pakistan",
-    "online tutors Pakistan learn online",
-    "English speaking course Pakistan",
-    "spoken English classes Pakistan online",
-]
+try:
+    SEARCH_QUERIES = json.loads(CONFIG_FILE.read_text(encoding="utf-8")).get("search_queries", [])
+except (OSError, json.JSONDecodeError):
+    SEARCH_QUERIES = []
+
 
 MAX_RESULTS_PER_QUERY = 20  # YouTube allows max 50, keep at 20 to save quota
 
@@ -57,6 +41,10 @@ def extract_emails(text):
 # ============================================================
 # HELPER — extract WhatsApp numbers from text
 # ============================================================
+def extract_phone(text):
+    match = re.search(r"(?:\+?92|0)[0-9 ()-]{8,15}", text or "")
+    return re.sub(r"\s+", " ", match.group(0)).strip() if match else ""
+
 def extract_whatsapp(text):
     if not text:
         return ""
@@ -169,7 +157,7 @@ def scrape_youtube_leads():
                 website = extract_website(description)
                 
                 # Skip leads with no way to contact them
-                if not email and not whatsapp:
+                if not email and not whatsapp and not website:
                     skipped_no_contact += 1
                     q_skip += 1
                     print("   [SKIP] contact details were not found on the channel page")
@@ -183,7 +171,12 @@ def scrape_youtube_leads():
                     "Subscribers": subscribers,
                     "Videos": video_count,
                     "Country": country,
+                    "City": next((c for c in ["Islamabad", "Rawalpindi", "Lahore", "Karachi"] if c.casefold() in description.casefold()), ""),
+                    "Levels Taught": ", ".join(lvl for lvl in ["O level", "A level", "Matric", "FSc"] if lvl.casefold() in description.casefold()),
+                    "Phone": extract_phone(description),
                     "Email": email,
+                    "Source URL": channel_url,
+                    "Email Source URL": channel_url if email else "",
                     "WhatsApp": whatsapp,
                     "Website": website,
                     "Channel URL": channel_url,
@@ -213,7 +206,13 @@ def scrape_youtube_leads():
         return
     
     df = pd.DataFrame(all_leads)
+    from lead_dedupe import keep_new_rows
+    old = pd.read_excel(LEADS_FILE) if LEADS_FILE.exists() else None
+    before_dedupe = len(df)
+    df = keep_new_rows(df, old)
+    print(f"Identity dedupe: {before_dedupe - len(df)} candidates matched saved history")
     
+    # Keep candidate rows with the original source and location metadata.
     # Sort: Hot leads first, then by subscriber count
     quality_order = {"Hot": 0, "Warm": 1, "Cold": 2}
     df["Quality Sort"] = df["Lead Quality"].map(quality_order)

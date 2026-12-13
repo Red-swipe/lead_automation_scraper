@@ -1,5 +1,5 @@
 """
-Build leads/mentis_leads_review.xlsx: a NEW copy of the lead data with
+Build the review workbook from qualified local candidates with
 Relevant (Y/N), Relevance Reason and Review Flag columns.
 
 Rules:
@@ -13,14 +13,19 @@ Rules:
 """
 import sys
 import json
+import re
+import os
+import shutil
+import time
 import pandas as pd
 from pathlib import Path
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-from paths import (LEADS_DIR, LEADS_FILE as SOURCE_FILE, MESSAGES_FILE, REVIEW_FILE as OUTPUT_FILE, BACKUP_DIR, CONFIG_FILE, CONFIG_DIR, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, SEND_LOG_FILE)
+from paths import (LEADS_DIR, LEADS_FILE as SOURCE_FILE, MESSAGES_FILE, REVIEW_FILE, DRYRUN_FILE, BACKUP_DIR, CONFIG_FILE, CONFIG_DIR, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, SEND_LOG_FILE)
 
+OUTPUT_FILE = DRYRUN_FILE if "--fake" in sys.argv else REVIEW_FILE
 OVERRIDE_FILE = CONFIG_DIR / "lead_overrides.json"
 LEVELS = ("O level", "A level", "Matric", "FSc")
 EXCLUDE_TERMS = ("ielts", "news", "jobs", "job updates", "vlog", "vlogger", "scholarships", "giveaway")
@@ -29,7 +34,7 @@ def _text(row, *columns):
     return " ".join(str(row.get(c, "") or "") for c in columns if c in row).casefold()
 
 def _quality(row, cities):
-    text = _text(row, "Channel Name", "Description Snippet", "Found Via Query", "Country", "City", "Levels Taught")
+    text = _text(row, "Channel Name", "Description Snippet", "Country", "City", "Levels Taught", "Website Notes")
     try:
         subscribers = int(float(row.get("Subscribers", 0) or 0))
     except (TypeError, ValueError):
@@ -38,11 +43,14 @@ def _quality(row, cities):
         return "N", "Creator exceeds 100,000 subscribers"
     if any(term in text for term in EXCLUDE_TERMS):
         return "N", "Excluded content category"
-    if any(x in text for x in ("india", "indian", "bangladesh", "bangladeshi", "foreign")) and "pakistan" not in text:
+    country = str(row.get("Country", "") or "").strip().casefold()
+    if country and country not in {"pk", "pakistan"}:
         return "N", "Outside Pakistan target market"
+    if any(x in text for x in ("india", "indian", "bangladesh", "bangladeshi")):
+        return "N", "Foreign channel or business"
     level_hits = [level for level in LEVELS if level.casefold() in text or (level == "FSc" and "f.sc" in text)]
-    location_hits = [city for city in cities if city.casefold() in text]
-    pakistan = "pakistan" in text or any(city.casefold() in text for city in cities)
+    location_hits = [city for city in cities if str(row.get("City", "") or "").casefold() == city.casefold()]
+    pakistan = bool(location_hits) and country in {"pk", "pakistan", ""}
     education = any(term in text for term in ("academy", "academies", "coaching", "tutor", "tuition", "teacher", "school", "teaching", "classes"))
     if level_hits and pakistan and education:
         where = ", ".join(location_hits) if location_hits else "Pakistan"
@@ -84,6 +92,12 @@ def _history_keys():
         try: lines=path.read_text(encoding="utf-8",errors="ignore").splitlines()
         except OSError: continue
         for line in lines:
+            if path.name == "send_log.txt" and not ("mode=LIVE" in line and "| sent |" in line):
+                continue
+            if path.name != "send_log.txt":
+                first=line.split("|",1)[0].strip()
+                normalized=re.sub(r"[^a-z0-9]", "", first.casefold())
+                if len(normalized)>=4: keys.add("name:"+normalized)
             for email in re.findall(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}",line,re.I):
                 email=email.casefold(); keys.add("email:"+email); keys.add("domain:"+email.rsplit("@",1)[1])
     return keys
@@ -100,9 +114,28 @@ def main():
     except (OSError, json.JSONDecodeError):
         cfg = {}
     cities = cfg.get("cities", ["Islamabad", "Rawalpindi", "Lahore", "Karachi"])
+    llm_limit = max(0, int(cfg.get("llm_unclear_limit", 10)))
+    llm_attempts = 0
     overrides = _load_overrides()
     for i, row in df.iterrows():
         verdict, reason = _quality(row, cities)
+        if verdict == "?" and "--no-llm" not in sys.argv and llm_attempts < llm_limit:
+            llm_attempts += 1
+            try:
+                from llm_client import generate
+                snippet = str(row.get("Description Snippet", "") or "")[:800]
+                prompt = ("Classify whether this public lead is a Pakistani academy, coaching centre, or tutor teaching O level, A level, Matric, or FSc. Exclude IELTS-only, news, jobs, vloggers, foreign entities, and creators over 100000 subscribers. Reply only JSON with Relevant Y, N, or ? and a short reason.\n"
+                          f"Name: {str(row.get('Channel Name',''))[:120]}\nCountry: {row.get('Country','')}\nCity: {row.get('City','')}\nDescription: {snippet}")
+                response, _provider = generate(prompt)
+                match = re.search(r"\{.*?\}", response, re.S)
+                if match:
+                    result = json.loads(match.group(0))
+                    llm_verdict = str(result.get("Relevant", "?")).upper()
+                    if llm_verdict in {"Y", "N"}:
+                        verdict = llm_verdict
+                        reason = "AI review: " + str(result.get("reason", "unclear case"))[:180]
+            except Exception:
+                pass
         override = overrides.get(str(row.get("Channel URL", "")).strip(), {})
         if isinstance(override, dict) and str(override.get("Relevant", "")).upper() in {"Y", "N"}:
             verdict = str(override["Relevant"]).upper()
@@ -155,14 +188,14 @@ def main():
     version_by_url = {}
     provider_by_url = {}
     sources = []
-    if OUTPUT_FILE.exists():
-        sources.append((OUTPUT_FILE, "review (newest)"))
+    if REVIEW_FILE.exists():
+        sources.append((REVIEW_FILE, "review (newest)"))
     if MESSAGES_FILE.exists():
         sources.append((MESSAGES_FILE, "messages (older)"))
     for f, label in reversed(sources):
         try:
             prev = pd.read_excel(f)
-            if f == OUTPUT_FILE:
+            if f == REVIEW_FILE:
                 for col in ("Manual Clear",):
                     if col in prev.columns:
                         old_values = dict(zip(prev["Channel URL"].astype(str), prev[col]))
@@ -233,7 +266,13 @@ def main():
         for _, row in df.iterrows()
     ]
 
-    df.to_excel(OUTPUT_FILE, index=False)
+    BACKUP_DIR.mkdir(parents=True, exist_ok=True)
+    if OUTPUT_FILE.exists():
+        backup=BACKUP_DIR/f"{OUTPUT_FILE.stem}_before_quality_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
+        shutil.copy2(OUTPUT_FILE,backup)
+    tmp=OUTPUT_FILE.with_name(OUTPUT_FILE.name+".tmp.xlsx")
+    df.to_excel(tmp,index=False)
+    os.replace(tmp,OUTPUT_FILE)
 
     # --- Summary -------------------------------------------------------
     print(f"\nSaved: {OUTPUT_FILE.name} ({len(df)} rows, source file untouched)")

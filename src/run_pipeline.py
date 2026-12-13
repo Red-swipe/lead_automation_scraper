@@ -20,7 +20,7 @@ import pandas as pd
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 
-from paths import ROOT, SRC_DIR, LEADS_DIR, REVIEW_FILE
+from paths import ROOT, SRC_DIR, LEADS_DIR, REVIEW_FILE, DRYRUN_FILE
 
 BASE = ROOT
 
@@ -57,7 +57,8 @@ def stage(stage_fn):
 
 
 def load_review():
-    return pd.read_excel(REVIEW_FILE)
+    path = DRYRUN_FILE if FAKE and DRYRUN_FILE.exists() else REVIEW_FILE
+    return pd.read_excel(path)
 
 
 # ---------------- stages ----------------
@@ -66,22 +67,21 @@ def stage_find_leads():
     if SKIP_SCRAPE:
         print("Scrape skipped (--skip-scrape). Using existing lead data.")
         return
-    print("--- YouTube ---")
-    rc = run_script("scraper.py")
-    if rc.returncode != 0:
-        print(f"YouTube scraper exited with code {rc.returncode}, continuing.")
-    print("\n--- Google Maps ---")
-    rc = run_script("maps_scraper.py")
-    if rc.returncode != 0:
-        print(f"Google Maps stage exited with code {rc.returncode}, continuing.")
+    for label, script in (("Google Maps", "maps_scraper.py"), ("YouTube", "scraper.py"), ("LinkedIn public results", "linkedin_scraper.py")):
+        print(f"--- {label} ---")
+        rc = run_script(script)
+        if rc.returncode != 0:
+            print(f"{label} source exited with code {rc.returncode}; continuing.")
 
 
 def stage_filter():
-    banner("[2/6] FILTERING (relevance)")
-    rc = run_script("lead_quality.py")
+    banner("[3/6] FILTERING (relevance)")
+    args = ["--no-llm", "--fake"] if FAKE else []
+    rc = run_script("lead_quality.py", args)
     if rc.returncode != 0:
         print(f"Relevance stage exited with code {rc.returncode}, continuing.")
-    if REVIEW_FILE.exists():
+    target_file = DRYRUN_FILE if FAKE else REVIEW_FILE
+    if target_file.exists():
         df = load_review()
         rel = df["Relevant"].astype(str).str.strip()
         print(f"\nY/N/? counts: Y={int((rel == 'Y').sum())} "
@@ -91,7 +91,10 @@ def stage_filter():
             print(f"Rows needing a manual verdict: {len(unknown)}")
 
 def stage_websites():
-    banner("[3/6] CHECKING WEBSITES (Y leads with a URL)")
+    banner("[2/6] ENRICHING PUBLIC WEBSITE CONTACTS")
+    if FAKE:
+        print("Website requests skipped in fake preview; local workbooks remain untouched.")
+        return
     rc = run_script("website_check.py")
     if rc.returncode != 0:
         print(f"Website stage exited with code {rc.returncode}, continuing.")
@@ -99,7 +102,7 @@ def stage_websites():
 
 def stage_write_messages():
     banner("[4/6] WRITING MESSAGES")
-    args = ["--fake", "--fresh"] if FAKE else []
+    args = ["--fake"] if FAKE else []
     if "--max" in sys.argv:
         i = sys.argv.index("--max")
         if i + 1 < len(sys.argv):
@@ -129,6 +132,8 @@ def stage_send():
     args = []
     if LIVE:
         args.append("--live")
+    if FAKE:
+        args.append("--fake")
     if DRY_RUN:
         args.append("--dry-run")
     rc = run_script("send_emails.py", args)
@@ -144,7 +149,7 @@ def main():
     else:
         print("SAFE MODE: provider failover; no lead contact details are shown.")
 
-    for fn in (stage_find_leads, stage_filter, stage_websites,
+    for fn in (stage_find_leads, stage_websites, stage_filter,
                stage_write_messages, stage_review, stage_send):
         stage(fn)
 

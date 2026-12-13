@@ -1,114 +1,95 @@
-"""
-Light website check for leads that have a URL in their channel data.
-
-- Uses the already-installed requests library, GET with a 10 second timeout.
-- Writes results into new columns Website URL and Website Notes in the
-  review file (mentis_leads_review.xlsx). Original files are never touched.
-- Leads with no URL in the data get "no website found in channel data".
-  This is NOT a claim that they have no website.
-- A WhatsApp channel link is not a website, so it is recorded as such
-  and not fetched.
-
-No messages are sent, nothing is called except the URLs found in the data.
-"""
-import sys
-import os
-import re
-import time
-import json
+"""Enrich candidate rows from public academy websites, without guessing contacts."""
+import os,re,time,json,shutil
+from datetime import datetime, timezone
+from html import unescape
+from urllib.parse import urljoin,urlparse
 import requests
 import pandas as pd
-from pathlib import Path
+from paths import LEADS_FILE, LOG_DIR, CONFIG_FILE, BACKUP_DIR
 
-if sys.platform == "win32":
-    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+TIMEOUT=10
+EMAIL_RE=re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}",re.I)
+PHONE_RE=re.compile(r"(?:\+?92|0)[0-9 ()-]{8,15}")
+LINK_RE=re.compile(r"contact|about|admission|reach[-_ ]?us",re.I)
 
-from paths import LEADS_DIR, REVIEW_FILE
+def log_skip(url,reason):
+    LOG_DIR.mkdir(parents=True,exist_ok=True)
+    with (LOG_DIR/"scrape_skips.txt").open("a",encoding="utf-8") as f:
+        f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} | website {reason} | {url}\n")
 
-TIMEOUT = 10
-NOT_A_WEBSITE_PREFIXES = ("https://whatsapp.com", "https://chat.whatsapp.com",
-                          "https://wa.me", "https://t.me")
-
-
-def check_site(url):
-    notes = []
-    https_ok = url.lower().startswith("https://")
-    notes.append("https" if https_ok else "no https (http only)")
-
-    start = time.time()
-    try:
-        resp = requests.get(url, timeout=TIMEOUT, headers={"User-Agent": "Mozilla/5.0 (site check)"})
-    except requests.exceptions.Timeout:
-        notes.append("no response within 10s (slow or down)")
-        return notes
-    except requests.exceptions.RequestException as e:
-        notes.append(f"unreachable ({type(e).__name__})")
-        return notes
-
-    elapsed = round(time.time() - start, 1)
-    notes.append(f"status {resp.status_code}, {elapsed}s")
-    if elapsed > 3:
-        notes.append(f"load time over 3 seconds (slow: {elapsed}s)")
-
-    html = resp.text or ""
-    notes.append(f"page size {len(html)} chars")
-
-    if re.search(r'<meta[^>]+name=["\']viewport["\']', html, re.I):
-        notes.append("mobile viewport: yes")
-    else:
-        notes.append("mobile viewport: NO (site may look bad on phones)")
-
-    years = re.findall(r"(?:&copy;|©|\(c\)|copyright)\D{0,15}(20\d{2})", html, re.I)
-    if years:
-        latest = max(int(y) for y in years)
-        notes.append(f"footer copyright year: {latest}" + (" (outdated)" if latest < time.localtime().tm_year - 1 else ""))
-    else:
-        notes.append("no copyright year found")
-
-    return notes
-
+def extract_contact_details(start_url,cities):
+    urls=[start_url]; host=urlparse(start_url).hostname; seen=set()
+    result={"email":"","email_source":"","phone":"","city":"","levels":"","notes":[]}
+    while urls and len(seen)<3:
+        current=urls.pop(0)
+        if current in seen:continue
+        seen.add(current)
+        started=time.monotonic()
+        try: response=requests.get(current,timeout=TIMEOUT,headers={"User-Agent":"MentisAILeadResearch/1.0"},allow_redirects=True)
+        except requests.exceptions.RequestException as exc:
+            result["notes"].append(type(exc).__name__);log_skip(current,"request failed");continue
+        elapsed=time.monotonic()-started
+        html=response.text or ""; lower=html.casefold()
+        if response.status_code in (401,403,429,503) or any(x in lower for x in ("captcha","verify you are human","unusual traffic")):
+            result["notes"].append("blocked or captcha; skipped");log_skip(current,"blocked or captcha");continue
+        if response.status_code>=400: result["notes"].append(f"HTTP {response.status_code}");continue
+        text=unescape(re.sub(r"<[^>]+>"," ",html))
+        if elapsed>3 and "load time over 3 seconds" not in result["notes"]:result["notes"].append("load time over 3 seconds")
+        if current==start_url and not start_url.casefold().startswith("https://"):result["notes"].append("no https")
+        if current==start_url and not re.search(r'<meta[^>]+name=["\']viewport["\']',html,re.I):result["notes"].append("mobile viewport: no")
+        if not result["email"]:
+            found=EMAIL_RE.findall(text)
+            if found:result["email"]=found[0].rstrip(".,;:!?)");result["email_source"]=response.url
+        if not result["phone"]:
+            match=PHONE_RE.search(text)
+            if match:result["phone"]=re.sub(r"\s+"," ",match.group(0)).strip()
+        if not result["city"]:
+            result["city"]=next((c for c in cities if c.casefold() in text.casefold()),"")
+        if not result["levels"]:
+            result["levels"] = ", ".join(level for level in ("O level","A level","Matric","FSc") if level.casefold() in text.casefold() or (level=="FSc" and "f.sc" in text.casefold()))
+        for href in re.findall(r"href=[\"']([^\"']+)[\"']",html,re.I):
+            link=urljoin(response.url,unescape(href)).split("#",1)[0]; parsed=urlparse(link)
+            if parsed.scheme in ("http","https") and parsed.hostname==host and LINK_RE.search(parsed.path) and link not in seen and link not in urls:urls.append(link)
+        if result["email"] and result["phone"] and result["city"] and result["levels"]:break
+    return result
 
 def main():
-    df = pd.read_excel(REVIEW_FILE)
-    df["Website URL"] = ""
-    df["Website Notes"] = ""
+    if not LEADS_FILE.exists():print("Candidate workbook missing.");return 1
+    df=pd.read_excel(LEADS_FILE).fillna("")
+    BACKUP_DIR.mkdir(parents=True,exist_ok=True)
+    backup=BACKUP_DIR/f"mentis_leads_before_website_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
+    shutil.copy2(LEADS_FILE,backup)
+    for col in ("City","Levels Taught","Phone","Email Source URL","Website URL","Website Notes","Website Checked At"):
+        if col not in df:df[col]=""
+    try:
+        cfg=json.loads(CONFIG_FILE.read_text(encoding="utf-8"));cities=cfg.get("cities",[]);limit=int(cfg.get("website_enrichment_limit",25))
+    except (OSError,json.JSONDecodeError):cities=[];limit=25
+    checked=skipped=0; now=datetime.now(timezone.utc)
+    for i,row in df.iterrows():
+        if checked>=limit:break
+        site=str(row.get("Website","") or "").strip()
+        if not site or site.lower().startswith(("https://whatsapp.com","https://chat.whatsapp.com","https://wa.me","https://t.me")):
+            skipped+=1;continue
+        stamp=str(row.get("Website Checked At","") or "").strip()
+        if stamp:
+            try:
+                if (now-datetime.fromisoformat(stamp)).days<30:continue
+            except ValueError:pass
+        if not site.startswith(("http://","https://")):site="https://"+site
+        details=extract_contact_details(site,cities)
+        if not str(row.get("Email","") or "").strip() and details["email"]:
+            df.at[i,"Email"]=details["email"];df.at[i,"Email Source URL"]=details["email_source"]
+        elif str(row.get("Email Source URL","") or "").strip()=="" and str(row.get("Email","") or "").strip():
+            df.at[i,"Email Source URL"]=str(row.get("Source URL","") or "")
+        if not str(row.get("Phone","") or "").strip() and details["phone"]:df.at[i,"Phone"]=details["phone"]
+        if not str(row.get("City","") or "").strip() and details["city"]:df.at[i,"City"]=details["city"]
+        if not str(row.get("Levels Taught","") or "").strip() and details["levels"]:df.at[i,"Levels Taught"]=details["levels"]
+        df.at[i,"Website URL"]=site
+        df.at[i,"Website Notes"]="; ".join(details["notes"])
+        df.at[i,"Website Checked At"]=now.isoformat(timespec="seconds")
+        checked+=1
+    tmp=LEADS_FILE.with_name(LEADS_FILE.name+".tmp.xlsx");df.to_excel(tmp,index=False);os.replace(tmp,LEADS_FILE)
+    print(f"Website enrichment: {checked} websites checked; {skipped} rows had no usable website; contact data was recorded only when found on a page.")
+    return 0
 
-    checked = 0
-    skipped = 0
-    for i, row in df.iterrows():
-        raw = row.get("Website", "")
-        url = "" if pd.isna(raw) else str(raw).strip()
-        name = str(row["Channel Name"]).strip()
-
-        # Only Y leads are worth checking.
-        if str(row.get("Relevant", "")).strip().upper() != "Y":
-            df.loc[i, "Website Notes"] = "not checked (lead not relevant)"
-            skipped += 1
-            continue
-
-        if not url:
-            df.loc[i, "Website Notes"] = "not checked (no URL in lead data)"
-            skipped += 1
-            continue
-
-        if url.lower().startswith(NOT_A_WEBSITE_PREFIXES):
-            df.loc[i, "Website URL"] = ""
-            df.loc[i, "Website Notes"] = f"not checked (link was {url.split('/')[2] if '://' in url else url}, not a website)"
-            skipped += 1
-            continue
-
-        df.loc[i, "Website URL"] = url
-        notes = "; ".join(check_site(url))
-        df.loc[i, "Website Notes"] = notes
-        checked += 1
-        print("[CHECKED] one site")
-
-    tmp = REVIEW_FILE.with_name(REVIEW_FILE.name + ".tmp.xlsx")
-    df.to_excel(tmp, index=False)
-    os.replace(tmp, REVIEW_FILE)
-    print(f"\nDone. {checked} site(s) fetched, {skipped} not checked (non-Y or no URL).")
-    print("No files deleted, no messages sent.")
-
-
-if __name__ == "__main__":
-    main()
+if __name__=="__main__":raise SystemExit(main())

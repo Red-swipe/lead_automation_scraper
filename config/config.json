@@ -12,19 +12,47 @@
     "Karachi"
   ],
   "search_queries": [
-    "O level academy",
-    "A level academy",
-    "Matric academy",
-    "FSc academy",
-    "O level tutor",
-    "A level tutor",
-    "Matric tutor",
-    "FSc tutor"
+    "O level academy tutor Islamabad",
+    "A level academy tutor Islamabad",
+    "Matric academy tutor Islamabad",
+    "FSc academy tutor Islamabad",
+    "O level academy tutor Rawalpindi",
+    "A level academy tutor Rawalpindi",
+    "Matric academy tutor Rawalpindi",
+    "FSc academy tutor Rawalpindi",
+    "O level academy tutor Lahore",
+    "A level academy tutor Lahore",
+    "Matric academy tutor Lahore",
+    "FSc academy tutor Lahore",
+    "O level academy tutor Karachi",
+    "A level academy tutor Karachi",
+    "Matric academy tutor Karachi",
+    "FSc academy tutor Karachi"
   ],
   "education_levels": [
     "O level",
     "A level",
     "Matric",
     "FSc"
-  ]
+  ],
+  "maps_queries": [
+    "O level academy and coaching centre in Islamabad",
+    "A level academy and coaching centre in Islamabad",
+    "Matric academy and coaching centre in Islamabad",
+    "FSc academy and coaching centre in Islamabad",
+    "O level academy and coaching centre in Rawalpindi",
+    "A level academy and coaching centre in Rawalpindi",
+    "Matric academy and coaching centre in Rawalpindi",
+    "FSc academy and coaching centre in Rawalpindi",
+    "O level academy and coaching centre in Lahore",
+    "A level academy and coaching centre in Lahore",
+    "Matric academy and coaching centre in Lahore",
+    "FSc academy and coaching centre in Lahore",
+    "O level academy and coaching centre in Karachi",
+    "A level academy and coaching centre in Karachi",
+    "Matric academy and coaching centre in Karachi",
+    "FSc academy and coaching centre in Karachi"
+  ],
+  "website_enrichment_limit": 15,
+  "llm_unclear_limit": 10
 }

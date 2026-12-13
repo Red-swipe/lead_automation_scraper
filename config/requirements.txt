@@ -5,3 +5,4 @@ requests
 google-api-python-client
 google-generativeai
 playwright
+beautifulsoup4
