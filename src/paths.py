@@ -1,0 +1,23 @@
+"""Central filesystem paths for the Mentis AI lead pipeline."""
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC_DIR = ROOT / "src"
+CONFIG_DIR = ROOT / "config"
+DATA_DIR = ROOT / "data"
+LEADS_DIR = DATA_DIR / "leads"
+LOG_DIR = DATA_DIR / "logs"
+BACKUP_DIR = DATA_DIR / "backups"
+ENV_FILE = CONFIG_DIR / ".env"
+CONFIG_FILE = CONFIG_DIR / "config.json"
+PRODUCTS_FILE = CONFIG_DIR / "products.json"
+LEADS_FILE = LEADS_DIR / "mentis_leads.xlsx"
+MESSAGES_FILE = LEADS_DIR / "mentis_leads_with_messages.xlsx"
+REVIEW_FILE = LEADS_DIR / "mentis_leads_review.xlsx"
+DRYRUN_FILE = LEADS_DIR / "mentis_leads_review_dryrun.xlsx"
+REVIEW_BACKUP = BACKUP_DIR / "mentis_leads_review_backup_latest.xlsx"
+SEND_LOG_FILE = LOG_DIR / "send_log.txt"
+DO_NOT_CONTACT_FILE = LOG_DIR / "do_not_contact.txt"
+ALREADY_CONTACTED_FILE = LOG_DIR / "already_contacted.txt"
+WHATSAPP_ONLY_FILE = LOG_DIR / "whatsapp_only_leads.txt"
+PERSONALIZE_LOG_FILE = LOG_DIR / "personalize_log.txt"

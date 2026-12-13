@@ -10,7 +10,8 @@ if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from dotenv import load_dotenv
-load_dotenv(Path(__file__).resolve().parent / ".env")
+from paths import ENV_FILE, LEADS_DIR, LEADS_FILE, BACKUP_DIR
+load_dotenv(ENV_FILE)
 
 API_KEY = os.environ.get("GOOGLE_API_KEY")
 
@@ -171,7 +172,7 @@ def scrape_youtube_leads():
                 if not email and not whatsapp:
                     skipped_no_contact += 1
                     q_skip += 1
-                    print(f"   [SKIP] {channel_name} | {subscribers:,} subs | no email or WhatsApp")
+                    print("   [SKIP] contact details were not found on the channel page")
                     continue
 
                 # Qualify the lead
@@ -194,9 +195,6 @@ def scrape_youtube_leads():
                 
                 all_leads.append(lead)
                 q_new += 1
-                
-                contact_indicator = "[EMAIL]" if email else ("[WA]" if whatsapp else "[NONE]")
-                print(f"   {contact_indicator} {channel_name} | {subscribers:,} subs | {quality} | {email or whatsapp or 'no contact'}")
             
             print(f"Searching: '{query}'... found {q_new} new, {q_dup} duplicates, {q_skip} skipped no contact")
             
@@ -204,7 +202,7 @@ def scrape_youtube_leads():
             time.sleep(0.5)
             
         except Exception as e:
-            print(f"Searching: '{query}'... failed ({e}), continuing")
+            print(f"Search failed ({type(e).__name__}); continuing")
             continue
     
     # ============================================================
@@ -223,14 +221,13 @@ def scrape_youtube_leads():
     df = df.drop(columns=["Quality Sort"])
     
     # Save to Excel
-    LEADS_DIR = Path(__file__).resolve().parent / "leads"
     LEADS_DIR.mkdir(exist_ok=True)
-    output_file = LEADS_DIR / "mentis_leads.xlsx"
+    output_file = LEADS_FILE
 
     # Merge by Channel URL instead of overwriting: never drop existing rows.
     # Back up the current file first (timestamped, never deleted).
     if output_file.exists():
-        backup = LEADS_DIR / f"mentis_leads_backup_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
+        backup = BACKUP_DIR / f"mentis_leads_backup_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
         pd.read_excel(output_file).to_excel(backup, index=False)
         print(f"Backed up previous leads to: {backup.name}")
         old = pd.read_excel(output_file)

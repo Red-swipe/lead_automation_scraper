@@ -1,0 +1,30 @@
+{
+  "daily_cap": 5,
+  "min_delay_seconds": 180,
+  "max_delay_seconds": 240,
+  "primary_provider": "gemini",
+  "max_emails_per_run": 5,
+  "test_recipient": "menttis.ai@gmail.com",
+  "cities": [
+    "Islamabad",
+    "Rawalpindi",
+    "Lahore",
+    "Karachi"
+  ],
+  "search_queries": [
+    "O level academy",
+    "A level academy",
+    "Matric academy",
+    "FSc academy",
+    "O level tutor",
+    "A level tutor",
+    "Matric tutor",
+    "FSc tutor"
+  ],
+  "education_levels": [
+    "O level",
+    "A level",
+    "Matric",
+    "FSc"
+  ]
+}

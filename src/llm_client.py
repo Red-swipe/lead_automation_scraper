@@ -8,8 +8,10 @@ from pathlib import Path
 import requests
 from dotenv import load_dotenv
 
-BASE = Path(__file__).resolve().parent
-load_dotenv(BASE / ".env")
+from paths import ROOT, CONFIG_FILE, ENV_FILE
+
+BASE = ROOT
+load_dotenv(ENV_FILE)
 
 def _key(name):
     return (os.getenv(name) or "").strip().strip("\"'").strip()
@@ -48,7 +50,7 @@ def strip_preamble(text):
 
 def _config_primary():
     try:
-        value = json.loads((BASE / "config.json").read_text(encoding="utf-8")).get("primary_provider", "gemini")
+        value = json.loads(CONFIG_FILE.read_text(encoding="utf-8")).get("primary_provider", "gemini")
         return "groq" if str(value).lower() == "groq" else "gemini"
     except Exception:
         return "gemini"

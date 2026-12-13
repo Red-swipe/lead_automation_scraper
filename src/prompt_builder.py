@@ -11,7 +11,7 @@ import json
 import zlib
 from pathlib import Path
 
-PRODUCTS_FILE = Path(__file__).resolve().parent / "products.json"
+from paths import PRODUCTS_FILE
 
 # Keep in sync with SENDER_NAME in send_emails.py (do not change either).
 SENDER_NAME = "Asjad from Mentis AI"

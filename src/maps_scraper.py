@@ -24,10 +24,10 @@ if sys.platform == "win32":
 
 from dotenv import load_dotenv
 
-BASE = Path(__file__).resolve().parent
-load_dotenv(BASE / ".env")
-LEADS_DIR = BASE / "leads"
-LEADS_FILE = LEADS_DIR / "mentis_leads.xlsx"
+from paths import ROOT, ENV_FILE, LEADS_DIR, LEADS_FILE, BACKUP_DIR
+
+BASE = ROOT
+load_dotenv(ENV_FILE)
 
 MAX_TEXT_SEARCHES = 15
 MAX_DETAIL_CALLS = 60
@@ -155,7 +155,7 @@ def main():
 
     added = kept = 0
     if LEADS_FILE.exists():
-        backup = LEADS_DIR / f"mentis_leads_backup_maps_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
+        backup = BACKUP_DIR / f"mentis_leads_backup_maps_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
         old = pd.read_excel(LEADS_FILE)
         old.to_excel(backup, index=False)
         print(f"Backed up previous leads to: {backup.name}")

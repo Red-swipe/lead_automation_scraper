@@ -23,8 +23,7 @@ from pathlib import Path
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-LEADS_DIR = Path(__file__).resolve().parent / "leads"
-REVIEW_FILE = LEADS_DIR / "mentis_leads_review.xlsx"
+from paths import LEADS_DIR, REVIEW_FILE
 
 TIMEOUT = 10
 NOT_A_WEBSITE_PREFIXES = ("https://whatsapp.com", "https://chat.whatsapp.com",
@@ -102,7 +101,7 @@ def main():
         notes = "; ".join(check_site(url))
         df.loc[i, "Website Notes"] = notes
         checked += 1
-        print(f"[CHECKED] {name}: {notes}")
+        print("[CHECKED] one site")
 
     tmp = REVIEW_FILE.with_name(REVIEW_FILE.name + ".tmp.xlsx")
     df.to_excel(tmp, index=False)

@@ -33,15 +33,12 @@ from dotenv import load_dotenv
 from prompt_builder import subject_for
 from validate_message import validate_from_row, label_prefix
 
-SCRIPT_DIR = Path(__file__).resolve().parent
-load_dotenv(SCRIPT_DIR / ".env")
-LEADS_DIR = SCRIPT_DIR / "leads"
-REVIEW_FILE = LEADS_DIR / "mentis_leads_review.xlsx"
-LOG_FILE = LEADS_DIR / "send_log.txt"
-DO_NOT_CONTACT = LEADS_DIR / "do_not_contact.txt"
-ALREADY_CONTACTED = LEADS_DIR / "already_contacted.txt"
-WHATSAPP_ONLY_FILE = LEADS_DIR / "whatsapp_only_leads.txt"
-CONFIG_FILE = SCRIPT_DIR / "config.json"
+from paths import (ROOT, ENV_FILE, CONFIG_FILE, REVIEW_FILE, SEND_LOG_FILE, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, WHATSAPP_ONLY_FILE, LEADS_DIR)
+SCRIPT_DIR = ROOT
+load_dotenv(ENV_FILE)
+LOG_FILE = SEND_LOG_FILE
+DO_NOT_CONTACT = DO_NOT_CONTACT_FILE
+ALREADY_CONTACTED = ALREADY_CONTACTED_FILE
 
 DEFAULT_CONFIG = {"daily_cap": 3, "min_delay_seconds": 120, "max_delay_seconds": 300}
 
@@ -329,7 +326,7 @@ def main():
         print("\nBatch (dry run, nothing will be sent):")
         for i, row in enumerate(preview, 1):
             name = str(row["Channel Name"]).strip()
-            print(f"  {i}. {name} -> {str(row['Email']).strip()} | {subject_for(name)}")
+            print(f"  Lead {i}: eligible; message and address hidden")
         try:
             answer = input(f'Type SEND {len(preview)} to confirm (dry run will still not send): ')
         except EOFError:
@@ -353,7 +350,7 @@ def main():
         print(f"\nLIVE batch ({len(sendable)} email(s), ordered P1 then P2 then P3):")
         for i, row in enumerate(sendable, 1):
             name = str(row["Channel Name"]).strip()
-            print(f"  {i}. {name} | {str(row['Email']).strip()} | {subject_for(name)}")
+            print(f"  Lead {i}: eligible for the confirmed live batch")
         expected = f"SEND {len(sendable)}"
         try:
             answer = input(f'\nType "{expected}" to send {len(sendable)} real email(s): ')
@@ -367,7 +364,7 @@ def main():
         # Safe default path: exactly ONE TEST email to the owner's address.
         sendable = batch[:1]
         mode = "TEST"
-        print(f"\nTEST: sending 1 email to {TEST_TARGET} (no lead receives anything).")
+        print("\nTEST mode: sending one internal test message (no lead receives anything).")
 
     sent_count = 0
     for i, row in enumerate(sendable, 1):
@@ -382,15 +379,15 @@ def main():
             send_email(recipient, subject, body)
             log_line(name, "sent", f"{email} (delivered to {recipient})", mode=mode)
             sent_count += 1
-            print(f"   [{mode}] {name} | {subject} -> {recipient}")
+            print(f"   [{mode}] message accepted by SMTP for batch item {i}")
         except smtplib.SMTPException as e:
             log_line(name, "failed", f"{email} | {e}", mode=mode)
-            print(f"\nSMTP error, stopping the run: {e}")
+            print(f"\nSMTP error ({type(e).__name__}); stopping the run.")
             print("Fix the SMTP/credential issue before sending again.")
             return 1
         except Exception as e:
             log_line(name, "failed", f"{email} | {e}", mode=mode)
-            print(f"\nError, stopping the run: {type(e).__name__}: {e}")
+            print(f"\nError ({type(e).__name__}); stopping the run.")
             return 1
 
         if mode == "LIVE" and i < len(sendable):
@@ -402,10 +399,10 @@ def main():
     print("Summary:")
     print(f"  sent this run: {sent_count}")
     print(f"  LIVE sends today: {count_sent_today()}/{daily_cap}")
-    print(f"  log: {LOG_FILE}")
+    print("  local send log updated (contents omitted)")
     print("\nReminders:")
     print("  - Check Gmail for bounces and failed deliveries.")
-    print("  - Add anyone who replies STOP to leads/do_not_contact.txt.")
+    print("  - Add anyone who replies STOP to the local do not contact list.")
     print("  - Wait a few days before raising the cap in config.json.")
     print("No links, no attachments, plain text only.")
     return 0

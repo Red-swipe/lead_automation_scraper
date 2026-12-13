@@ -372,7 +372,7 @@ if __name__ == "__main__":
     if sys.platform == "win32":
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-    REVIEW_FILE = Path(__file__).resolve().parent / "leads" / "mentis_leads_review.xlsx"
+    from paths import REVIEW_FILE
     df = pd.read_excel(REVIEW_FILE)
     msgs = df["Outreach Message"].fillna("").astype(str).str.strip()
     for i, row in df[msgs != ""].iterrows():

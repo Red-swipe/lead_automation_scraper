@@ -41,13 +41,11 @@ if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from dotenv import load_dotenv
-load_dotenv(Path(__file__).resolve().parent / ".env")
+from paths import (ENV_FILE, LEADS_DIR, REVIEW_FILE, DRYRUN_FILE, REVIEW_BACKUP, PERSONALIZE_LOG_FILE, BACKUP_DIR)
+load_dotenv(ENV_FILE)
 
-LEADS_DIR = Path(__file__).resolve().parent / "leads"
-REVIEW_FILE = LEADS_DIR / "mentis_leads_review.xlsx"
-DRYRUN_FILE = LEADS_DIR / "mentis_leads_review_dryrun.xlsx"
-BACKUP_LATEST = LEADS_DIR / "mentis_leads_review_backup_latest.xlsx"
-LOG_FILE = LEADS_DIR / "personalize_log.txt"
+BACKUP_LATEST = REVIEW_BACKUP
+LOG_FILE = PERSONALIZE_LOG_FILE
 
 MAX_PER_RUN = 10          # cap per run, configurable
 BACKOFF_BASE = 5          # seconds, 5xx only
@@ -259,9 +257,9 @@ def main():
     FORCE = parse_force_names(sys.argv)
     ONLY = parse_names(sys.argv, "--only-names")
     if FORCE:
-        print(f"FORCED regeneration for: {', '.join(sorted(FORCE))}")
+        print(f"FORCED regeneration requested for {len(FORCE)} rows")
     if ONLY:
-        print(f"ONLY THESE LEADS in scope: {', '.join(sorted(ONLY))}")
+        print(f"Restricted scope: {len(ONLY)} rows")
     if REGEN:
         print(f"REGEN MODE: only eligible rows are regenerated. PASS rows on {PROMPT_VERSION} are protected.")
 
@@ -295,7 +293,7 @@ def main():
 
     if whatsapp_rows:
         for name in whatsapp_rows:
-            print(f"   [whatsapp only, skipped] {name}")
+            print("   [whatsapp only, skipped] one row")
     if ONLY:
         print(f"   [out of scope this run] {out_of_scope} other Y leads (not in --only-names)")
     print(f"Y leads: {len(y)} | eligible for generation: {len(eligible_rows)} | "
@@ -313,7 +311,7 @@ def main():
             why = "existing message FAILS validation"
         else:
             why = f"prompt version {row_version(row) or 'empty'} differs from {PROMPT_VERSION}"
-        print(f"   [eligible] {name} | {why}")
+        print("   [eligible] one row")
 
     todo = df.loc[eligible_rows].copy()
 
@@ -342,7 +340,7 @@ def main():
             _test_text, test_provider = llm_generate("Reply with the single word: ready")
             print(f"Provider chain test call OK ({test_provider})")
         except ProviderUnavailable as exc:
-            print(str(exc))
+            print(f"Provider failure: {type(exc).__name__}")
             return finalize(1)
 
     fake_state = {"calls": 0}
@@ -363,7 +361,7 @@ def main():
             "has_email": not is_whatsapp,
             "website_notes": str(row.get("Website Notes", "")),
         }
-        print(f"\nWriting message for {name} ({i}/{len(batch)})...", end=" ", flush=True)
+        print(f"\nWriting message for batch item {i}/{len(batch)}...", end=" ", flush=True)
 
         prompt = build_prompt(lead)
         message = None
@@ -381,7 +379,7 @@ def main():
                 err = str(e)
                 if isinstance(e, ProviderUnavailable) and err.startswith("Both providers unavailable:"):
                     log_line(url, name, "skipped", "both providers unavailable")
-                    print("\n" + err)
+                    print("\nGenerated message failed validation; details omitted.")
                     return finalize(1)
                 if is_daily_quota_429(err):
                     log_line(url, name, "skipped", "quota exhausted, run stopped")
@@ -422,7 +420,7 @@ def main():
                 err = str(e)
                 if isinstance(e, ProviderUnavailable) and err.startswith("Both providers unavailable:"):
                     log_line(url, name, "skipped", "both providers unavailable")
-                    print("\n" + err)
+                    print("\nGenerated message failed validation; details omitted.")
                     return finalize(1)
                 print(f"   [regen failed: {type(e).__name__}]")
                 break

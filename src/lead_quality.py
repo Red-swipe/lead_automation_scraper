@@ -1,0 +1,261 @@
+"""
+Build leads/mentis_leads_review.xlsx: a NEW copy of the lead data with
+Relevant (Y/N), Relevance Reason and Review Flag columns.
+
+Rules:
+- NEVER modifies mentis_leads.xlsx or mentis_leads_with_messages.xlsx.
+- Relevance comes from education level, Pakistan location, and hard excludes.
+- Unclear rows remain pending; URL-keyed manual overrides may set Y or N.
+- Duplicate identities are suppressed across email, domain, phone, and name.
+- Routing: any lead with both Email and WhatsApp gets Send Via = Email.
+- Existing valid messages are carried over keyed by Channel URL, so the
+  17 already-written messages are never regenerated.
+"""
+import sys
+import json
+import pandas as pd
+from pathlib import Path
+
+if sys.platform == "win32":
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+
+from paths import (LEADS_DIR, LEADS_FILE as SOURCE_FILE, MESSAGES_FILE, REVIEW_FILE as OUTPUT_FILE, BACKUP_DIR, CONFIG_FILE, CONFIG_DIR, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, SEND_LOG_FILE)
+
+OVERRIDE_FILE = CONFIG_DIR / "lead_overrides.json"
+LEVELS = ("O level", "A level", "Matric", "FSc")
+EXCLUDE_TERMS = ("ielts", "news", "jobs", "job updates", "vlog", "vlogger", "scholarships", "giveaway")
+
+def _text(row, *columns):
+    return " ".join(str(row.get(c, "") or "") for c in columns if c in row).casefold()
+
+def _quality(row, cities):
+    text = _text(row, "Channel Name", "Description Snippet", "Found Via Query", "Country", "City", "Levels Taught")
+    try:
+        subscribers = int(float(row.get("Subscribers", 0) or 0))
+    except (TypeError, ValueError):
+        subscribers = 0
+    if subscribers > 100000:
+        return "N", "Creator exceeds 100,000 subscribers"
+    if any(term in text for term in EXCLUDE_TERMS):
+        return "N", "Excluded content category"
+    if any(x in text for x in ("india", "indian", "bangladesh", "bangladeshi", "foreign")) and "pakistan" not in text:
+        return "N", "Outside Pakistan target market"
+    level_hits = [level for level in LEVELS if level.casefold() in text or (level == "FSc" and "f.sc" in text)]
+    location_hits = [city for city in cities if city.casefold() in text]
+    pakistan = "pakistan" in text or any(city.casefold() in text for city in cities)
+    education = any(term in text for term in ("academy", "academies", "coaching", "tutor", "tuition", "teacher", "school", "teaching", "classes"))
+    if level_hits and pakistan and education:
+        where = ", ".join(location_hits) if location_hits else "Pakistan"
+        return "Y", f"Teaches {', '.join(level_hits)} in {where}"
+    if education or level_hits:
+        return "?", "Education level or Pakistani location needs manual review"
+    return "N", "No target academic teaching signal"
+
+def _load_overrides():
+    try:
+        raw = json.loads(OVERRIDE_FILE.read_text(encoding="utf-8"))
+        return raw if isinstance(raw, dict) else {}
+    except (OSError, json.JSONDecodeError):
+        return {}
+
+def _identity_keys(row):
+    import re
+    from urllib.parse import urlparse
+    keys=set()
+    email=str(row.get("Email", "") or "").strip().casefold()
+    if "@" in email:
+        keys.add("email:"+email)
+        keys.add("domain:"+email.rsplit("@",1)[1])
+    for value in (row.get("Website", ""), row.get("Website URL", "")):
+        host=urlparse(str(value or "").strip() if "://" in str(value or "") else "https://"+str(value or "").strip()).hostname
+        if host:
+            host=host.lower().removeprefix("www.")
+            keys.add("domain:"+host)
+    phone=re.sub(r"\D", "", str(row.get("Phone", "") or row.get("Phone Number", "") or ""))
+    if len(phone)>=7: keys.add("phone:"+phone)
+    name=re.sub(r"[^a-z0-9]", "", str(row.get("Channel Name", "") or "").casefold())
+    if len(name)>=4: keys.add("name:"+name)
+    return keys
+
+def _history_keys():
+    import re
+    keys=set()
+    for path in (DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, SEND_LOG_FILE):
+        try: lines=path.read_text(encoding="utf-8",errors="ignore").splitlines()
+        except OSError: continue
+        for line in lines:
+            for email in re.findall(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}",line,re.I):
+                email=email.casefold(); keys.add("email:"+email); keys.add("domain:"+email.rsplit("@",1)[1])
+    return keys
+
+
+def main():
+    df = pd.read_excel(SOURCE_FILE)
+    df["Relevant"] = ""
+    df["Relevance Reason"] = ""
+    df["Review Flag"] = ""
+    df["Manual Clear"] = ""
+    try:
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        cfg = {}
+    cities = cfg.get("cities", ["Islamabad", "Rawalpindi", "Lahore", "Karachi"])
+    overrides = _load_overrides()
+    for i, row in df.iterrows():
+        verdict, reason = _quality(row, cities)
+        override = overrides.get(str(row.get("Channel URL", "")).strip(), {})
+        if isinstance(override, dict) and str(override.get("Relevant", "")).upper() in {"Y", "N"}:
+            verdict = str(override["Relevant"]).upper()
+            reason = "Manual override" + (": " + str(override.get("reason", "")).strip() if override.get("reason") else "")
+        df.loc[i, "Relevant"] = verdict
+        df.loc[i, "Relevance Reason"] = reason
+
+    # --- Review flags -------------------------------------------------
+    # Suspicious email spelling is held for manual review and never auto-corrected.
+    typo_mask = df["Email"].fillna("").astype(str).str.contains(r"@(?:gmil|gamil|gmaul|gmal)\.", case=False, regex=True)
+    for i in df[typo_mask].index:
+        df.loc[i, "Review Flag"] = "EMAIL TYPO: looks like gmail.com misspelled, manual review required"
+
+
+    # Dedupe against prior contact history and within this source by all available identities.
+    seen = _history_keys()
+    for i, row in df.iterrows():
+        keys = _identity_keys(row)
+        if keys & seen:
+            flag = "DUPLICATE OR CONTACTED IDENTITY; suppressed by prior history or an earlier row"
+            existing = str(df.loc[i, "Review Flag"] or "").strip()
+            df.loc[i, "Review Flag"] = (existing + "; " if existing else "") + flag
+            df.loc[i, "Relevant"] = "N"
+            df.loc[i, "Relevance Reason"] = "Identity matches existing contact history or a duplicate"
+        seen.update(keys)
+    em = df["Email"].fillna("").astype(str).str.strip()
+
+    # --- Email label cleanup (review file only) ------------------------
+    # Cells like "Email-name@gmail.com" or "Contact: name@site.com" are not
+    # addresses. The label is stripped mechanically; the address itself is
+    # never guessed. Anything still invalid afterwards is flagged and left
+    # alone, and the sender refuses label flagged cells.
+    from validate_message import label_prefix, clean_email, EMAIL_RE
+    fixed = []
+    for i in df.index:
+        raw = "" if pd.isna(df.at[i, "Email"]) else str(df.at[i, "Email"]).strip()
+        prefix = label_prefix(raw)
+        if not prefix:
+            continue
+        cleaned = clean_email(raw)
+        name = str(df.at[i, "Channel Name"]).strip()
+        if EMAIL_RE.match(cleaned):
+            df.at[i, "Email"] = cleaned
+            fixed.append((name, raw, cleaned))
+        else:
+            df.at[i, "Review Flag"] = (str(df.at[i, "Review Flag"]).strip() + "; " if df.at[i, "Review Flag"] else "") \
+                + f"EMAIL LABEL: {prefix!r} prefix, no clean address could be read"
+    msg_by_url = {}
+    raw_by_url = {}
+    version_by_url = {}
+    provider_by_url = {}
+    sources = []
+    if OUTPUT_FILE.exists():
+        sources.append((OUTPUT_FILE, "review (newest)"))
+    if MESSAGES_FILE.exists():
+        sources.append((MESSAGES_FILE, "messages (older)"))
+    for f, label in reversed(sources):
+        try:
+            prev = pd.read_excel(f)
+            if f == OUTPUT_FILE:
+                for col in ("Manual Clear",):
+                    if col in prev.columns:
+                        old_values = dict(zip(prev["Channel URL"].astype(str), prev[col]))
+                        df[col] = df["Channel URL"].astype(str).map(old_values).fillna("")
+                # Preserve owner-edited review holds and flags by stable URL.
+                for col in ("Review Flag",):
+                    if col in prev.columns:
+                        old_flags = dict(zip(prev["Channel URL"].astype(str), prev[col]))
+                        for i, u in enumerate(df["Channel URL"].astype(str)):
+                            old_flag = old_flags.get(u, "")
+                            flag = "" if pd.isna(old_flag) or str(old_flag).strip().lower() == "nan" else str(old_flag).strip()
+                            if flag and not str(df.loc[i, col]).strip():
+                                df.loc[i, col] = flag
+            for _, r in prev.iterrows():
+                m = "" if pd.isna(r.get("Outreach Message", "")) else str(r["Outreach Message"]).strip()
+                u = str(r.get("Channel URL", ""))
+                if m and not m.startswith("[ERROR"):
+                    msg_by_url[u] = (m, str(r.get("Send Via", "")))
+                    provider = str(r.get("Generated By", "") or "").strip()
+                    if provider and provider.lower() != "nan":
+                        provider_by_url[u] = provider
+                    v = str(r.get("Prompt Version", "") or "").strip()
+                    if v and v.lower() != "nan":
+                        version_by_url[u] = v
+                if m:
+                    raw_by_url[u] = m
+        except Exception as e:
+            print(f"Note: could not read {f.name}: {e}")
+    matched = df["Channel URL"].astype(str).map(lambda u: u in msg_by_url)
+    # Old Message preserves EVERY original value (valid or error) and is
+    # never overwritten later. Outreach Message starts from valid ones only.
+    df["Old Message"] = df["Channel URL"].astype(str).map(raw_by_url).fillna("")
+    df["Outreach Message"] = [msg_by_url.get(u, ("", ""))[0] for u in df["Channel URL"].astype(str)]
+    df["Send Via"] = [msg_by_url.get(u, ("", ""))[1] for u in df["Channel URL"].astype(str)]
+    # The prompt version that produced each carried message must survive the
+    # rebuild, otherwise approved messages would look stale and become eligible.
+    df["Prompt Version"] = df["Channel URL"].astype(str).map(version_by_url).fillna("")
+    df["Generated By"] = df["Channel URL"].astype(str).map(provider_by_url).fillna("")
+    print(f"Carried over {int(matched.sum())} existing valid messages (keyed by Channel URL)")
+    print(f"Preserved {int((df['Old Message'].fillna('').astype(str).str.strip() != '').sum())} old messages (valid and error) in Old Message column")
+
+    # --- Routing fix: both email and WhatsApp -> Send Via = Email ------
+    has_em = df["Email"].fillna("").astype(str).str.strip() != ""
+    has_wa = df["WhatsApp"].fillna("").astype(str).str.strip() != ""
+    both = has_em & has_wa
+    df.loc[both, "Send Via"] = "Email"
+    print(f"Routing fix: {int(both.sum())} leads with both email and WhatsApp set to Send Via = Email")
+    # --- Priority: small and mid academies/tutors first, >1M subs last ---
+    def priority(subs):
+        try:
+            subs = int(subs)
+        except (ValueError, TypeError):
+            subs = 0
+        if subs < 50000:
+            return "P1 (small/mid, contact first)"
+        if subs < 1000000:
+            return "P2 (mid/large)"
+        return "P3 (over 1M subs, last)"
+    df["Priority"] = df["Subscribers"].map(priority)
+
+    # Always recalculate validation after carrying messages into the working
+    # file so filters, status, and sending all see the current rules.
+    from validate_message import validate_from_row
+    df["Validation"] = [
+        ("PASS" if validate_from_row(row, str(row.get("Outreach Message", "")).strip())[0]
+         else "FAIL: " + "; ".join(validate_from_row(row, str(row.get("Outreach Message", "")).strip())[1]))
+        if str(row.get("Outreach Message", "")).strip() else ""
+        for _, row in df.iterrows()
+    ]
+
+    df.to_excel(OUTPUT_FILE, index=False)
+
+    # --- Summary -------------------------------------------------------
+    print(f"\nSaved: {OUTPUT_FILE.name} ({len(df)} rows, source file untouched)")
+    y = df[(df["Relevant"] == "Y") & (has_em)]
+    print(f"Relevant Y with email: {len(y)}")
+    print(f"Relevant N: {int((df['Relevant'] == 'N').sum())}")
+    print(f"Relevance counts: Y={int((df['Relevant'] == 'Y').sum())} "
+          f"N={int((df['Relevant'] == 'N').sum())} "
+          f"?={int((df['Relevant'] == '?').sum())}")
+    unknown = df[df["Relevant"] == "?"]
+    if len(unknown):
+        print(f"Rows needing a manual verdict: {len(unknown)}")
+    flagged = df[df["Review Flag"] != ""]
+    print(f"Review flags: {len(flagged)}")
+
+    if fixed:
+        print(f"\nEmail label cleanup in this review file only ({len(fixed)} cell(s)); values omitted")
+    else:
+        print("\nEmail label cleanup: no labelled email cells found.")
+
+
+if __name__ == "__main__":
+    # No input() here: this script runs as a child of run_pipeline.py, which
+    # owns the pause at the end of the run.
+    main()

@@ -1,9 +1,10 @@
-# Secrets
+# Local credentials and runtime data
+config/.env
 .env
-
-# Leads data (contains personal contact info)
-leads/
-
-# Python
+data/
+*.log
+*.tmp.xlsx
 __pycache__/
-*.pyc
+*.py[cod]
+.venv/
+venv/
