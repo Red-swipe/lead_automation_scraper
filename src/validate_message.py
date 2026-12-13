@@ -78,11 +78,6 @@ BULLET_CHARS = "•‣⁃∙·*"
 
 
 SIGNOFF_LINE = "asjad from mentis ai"
-APPROVED_MENTIS_LINES = {
-    "Mentis AI builds AI assistants that answer student inquiries on WhatsApp, along with fee reminders and websites.",
-    "Mentis AI builds AI assistants for student inquiries on WhatsApp, plus fee reminders and websites.",
-    "At Mentis AI we build AI assistants for student inquiries on WhatsApp, as well as fee reminders and websites.",
-}
 IRRELEVANT_FACTS = {"university", "college", "campus", "lahore", "karachi", "islamabad", "king", "edward", "medical"}
 
 
@@ -95,8 +90,10 @@ def _strip_signoff(text):
 
 
 def _word_limit_ok(message, is_whatsapp):
-    limit = 50 if is_whatsapp else 80
+    limit = 50 if is_whatsapp else 90
     countable = _strip_signoff(message)
+    if not is_whatsapp:
+        countable = message.strip() + "\nIf you would rather not hear from me, just reply STOP and I will not email again."
     return len(countable.split()) <= limit, limit
 
 
@@ -158,6 +155,9 @@ def _normalized_name(value):
 
 def _sentences(text):
     body = _strip_signoff(text)
+    lines = body.splitlines()
+    if lines and lines[0].strip().casefold() == "assalam o alaikum,":
+        body = "\n".join(lines[1:])
     # Protect common abbreviations so "Dr." does not start a new sentence.
     protected = body
     for i, ab in enumerate(_ABBREVIATIONS):
@@ -231,17 +231,19 @@ def validate_message(message, channel_name, description="", niche="",
 
     body_lines = [x.strip() for x in text.strip().splitlines() if x.strip()]
     if not is_whatsapp:
-        if len(sents) != 4:
-            reasons.append("email must contain exactly four sentences")
-        if not body_lines or body_lines[-1].lower() != "asjad from mentis ai":
+        if not body_lines or body_lines[0].casefold() != "assalam o alaikum,":
+            reasons.append("missing Assalam o Alaikum greeting")
+        if body_lines[-1].casefold() != "asjad from mentis ai":
             reasons.append("missing exact sign off line")
-        if len(sents) == 4:
-            if sents[1] not in APPROVED_MENTIS_LINES:
-                reasons.append("sentence two must use an approved Mentis AI line")
-            if not sents[3].rstrip().endswith("?"):
-                reasons.append("sentence four must be the soft question")
-            if not _normalized_name(sents[0]).startswith(_normalized_name(channel_name)):
-                reasons.append("sentence one must name the channel first")
+        if not 3 <= len(sents) <= 5:
+            reasons.append("email should have three to five short sentences")
+        if sents and _normalized_name(channel_name) not in _normalized_name(sents[0]):
+            reasons.append("first sentence must mention the lead by name")
+        if text.count("?") != 1 or not sents or not sents[-1].rstrip().endswith("?"):
+            reasons.append("include one soft question as the final sentence")
+        offer = " ".join(sents).casefold()
+        if not all(term in offer for term in ("websites", "ai automations", "custom software", "affordable")):
+            reasons.append("missing the approved affordable services offer")
     for sentence in sents:
         if _fragment(sentence):
             reasons.append("contains a sentence fragment")
