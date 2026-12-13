@@ -1,6 +1,4 @@
 """Offline checks for the current outreach format; all lead data is fictional."""
-import sys
-from pathlib import Path
 from validate_message import validate_message
 from prompt_builder import subject_for, sample_message, PROMPT_VERSION
 

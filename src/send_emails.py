@@ -28,12 +28,11 @@ from email.mime.text import MIMEText
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-from pathlib import Path
 from dotenv import load_dotenv
 from prompt_builder import subject_for
 from validate_message import validate_from_row, label_prefix
 
-from paths import (ROOT, ENV_FILE, CONFIG_FILE, REVIEW_FILE, SEND_LOG_FILE, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, WHATSAPP_ONLY_FILE, LEADS_DIR, DRYRUN_FILE)
+from paths import (ROOT, ENV_FILE, CONFIG_FILE, REVIEW_FILE, SEND_LOG_FILE, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, WHATSAPP_ONLY_FILE, DRYRUN_FILE)
 SCRIPT_DIR = ROOT
 load_dotenv(ENV_FILE)
 LOG_FILE = SEND_LOG_FILE

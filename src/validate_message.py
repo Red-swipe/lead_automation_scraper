@@ -369,7 +369,6 @@ def validate_from_row(row, message):
 if __name__ == "__main__":
     import sys
     import pandas as pd
-    from pathlib import Path
 
     if sys.platform == "win32":
         sys.stdout.reconfigure(encoding="utf-8", errors="replace")

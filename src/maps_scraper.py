@@ -11,11 +11,12 @@ No new dependencies: plain urllib.
 """
 import json
 import os
+import re
 import sys
 import time
+import atexit
 import urllib.error
 import urllib.request
-from pathlib import Path
 
 import pandas as pd
 
@@ -32,11 +33,15 @@ load_dotenv(ENV_FILE)
 MAX_TEXT_SEARCHES = 16
 MAX_DETAIL_CALLS = 60
 TIMEOUT = 20
+_PLAYWRIGHT = None
+_BROWSER = None
+_PUBLIC_PAGE = None
 
 try:
     _cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
     QUERIES = _cfg.get("maps_queries", [])
-except (OSError, json.JSONDecodeError):
+except (OSError, json.JSONDecodeError) as exc:
+    print(f"Maps query configuration warning ({type(exc).__name__})")
     QUERIES = []
 
 
@@ -71,6 +76,56 @@ def search_text(query, key):
     return _post(TEXT_SEARCH_URL, {"textQuery": query, "pageSize": 20}, key, FIELD_MASK)
 
 
+def place_details(place_id, key):
+    req = urllib.request.Request(PLACE_DETAILS_URL.format(place_id=place_id))
+    req.add_header("X-Goog-Api-Key", key)
+    req.add_header("X-Goog-FieldMask", "id,displayName,formattedAddress,nationalPhoneNumber,internationalPhoneNumber,websiteUri")
+    with urllib.request.urlopen(req, timeout=TIMEOUT) as resp:
+        return json.loads(resp.read().decode("utf-8"))
+
+
+def playwright_place_details(place):
+    """Open one public Maps place and extract visible contact details."""
+    page = _public_page()
+    page.goto(place.get("url", ""), wait_until="domcontentloaded", timeout=10000)
+    page.wait_for_timeout(700)
+    def aria(selector):
+        element = page.locator(selector).first
+        return element.get_attribute("aria-label") if element.count() else ""
+    address_label = aria('button[data-item-id="address"]') or aria('button[aria-label^="Address:"]')
+    phone_label = aria('button[data-item-id^="phone"]') or aria('button[aria-label^="Phone:"]')
+    phone = re.search(r"(?:\+?92|0)[0-9 ()-]{8,15}", phone_label)
+    website_element = page.locator('a[data-item-id="authority"]').first
+    website = website_element.get_attribute("href") if website_element.count() else ""
+    return {"formattedAddress": re.sub(r"^Address:\s*", "", address_label).strip(),
+            "nationalPhoneNumber": phone.group(0) if phone else "", "websiteUri": website or ""}
+
+
+def _close_public_browser():
+    global _PLAYWRIGHT, _BROWSER, _PUBLIC_PAGE
+    if _BROWSER:
+        _BROWSER.close()
+    if _PLAYWRIGHT:
+        _PLAYWRIGHT.stop()
+    _PLAYWRIGHT = _BROWSER = _PUBLIC_PAGE = None
+
+
+def _public_page():
+    global _PLAYWRIGHT, _BROWSER, _PUBLIC_PAGE
+    if _PUBLIC_PAGE is None:
+        from playwright.sync_api import sync_playwright
+        _PLAYWRIGHT = sync_playwright().start()
+        _BROWSER = _PLAYWRIGHT.chromium.launch(headless=True)
+        _PUBLIC_PAGE = _BROWSER.new_page(locale="en-PK")
+        atexit.register(_close_public_browser)
+    return _PUBLIC_PAGE
+
+
+def city_from_query(query):
+    return next((city for city in ("Islamabad", "Rawalpindi", "Lahore", "Karachi")
+                 if re.search(r"(?<![a-z])" + re.escape(city) + r"(?![a-z])", query, re.I)), "")
+
+
 def place_url(place_id):
     return f"https://www.google.com/maps/place/?q=place_id:{place_id}"
 
@@ -94,32 +149,28 @@ def _log_skip(message):
 def playwright_search(query):
     """Read public Maps results; stop on captcha or block pages."""
     from urllib.parse import quote_plus
-    from playwright.sync_api import sync_playwright
     url="https://www.google.com/maps/search/"+quote_plus(query)
-    with sync_playwright() as p:
-        browser=p.chromium.launch(headless=True)
-        page=browser.new_page(locale="en-PK")
-        try:
-            page.goto(url,wait_until="domcontentloaded",timeout=25000)
-            page.wait_for_timeout(1800)
-            body=page.locator("body").inner_text(timeout=5000).casefold()
-            if any(term in body for term in ("captcha", "unusual traffic", "verify you are human")):
-                _log_skip(f"Google Maps blocked or captcha; skipped query {query}")
-                return []
-            items=page.locator('a[href*="/maps/place/"]').evaluate_all("""els => els.map(a => ({name:(a.getAttribute('aria-label')||a.innerText||'').trim(),url:a.href,context:(a.closest('[role=article]')?.innerText||'')})).filter(x=>x.name&&x.url)""")
-            out=[];seen=set()
-            for item in items:
-                key=item['url'].split('?')[0]
-                if key in seen:continue
-                seen.add(key)
-                phone=re.search(r"(?:\+?92|0)[0-9 ()-]{8,15}",item.get('context',''))
-                out.append({"id":key,"url":key,"displayName":{"text":item['name']},"nationalPhoneNumber":phone.group(0) if phone else "","websiteUri":"","formattedAddress":""})
-            return out
-        except Exception as exc:
-            _log_skip(f"Google Maps page skipped ({type(exc).__name__}) for query {query}")
+    page = _public_page()
+    try:
+        page.goto(url,wait_until="domcontentloaded",timeout=15000)
+        page.wait_for_timeout(1200)
+        body=page.locator("body").inner_text(timeout=5000).casefold()
+        if any(term in body for term in ("captcha", "unusual traffic", "verify you are human")):
+            _log_skip(f"Google Maps blocked or captcha; skipped query {query}")
             return []
-        finally:
-            browser.close()
+        items=page.locator('a[href*="/maps/place/"]').evaluate_all("""els => els.map(a => ({name:(a.getAttribute('aria-label')||a.innerText||'').trim(),url:a.href,context:(a.closest('[role=article]')?.innerText||'')})).filter(x=>x.name&&x.url)""")
+        out=[];seen=set()
+        for item in items:
+            key=item['url'].split('?')[0]
+            if key in seen:continue
+            seen.add(key)
+            phone=re.search(r"(?:\+?92|0)[0-9 ()-]{8,15}",item.get('context',''))
+            out.append({"id":key,"url":key,"displayName":{"text":item['name']},"nationalPhoneNumber":phone.group(0) if phone else "","websiteUri":"","formattedAddress":""})
+        return out
+    except Exception as exc:
+        _log_skip(f"Google Maps page skipped ({type(exc).__name__}) for query {query}")
+        print(f"Google Maps page failed ({type(exc).__name__}) for a query")
+        return []
 
 def main():
     print("\nMentis AI - Google Maps leads")
@@ -134,6 +185,7 @@ def main():
     rows = []
     searches = details = 0
     errors = 0
+    zero_result_queries = 0
 
     for query in QUERIES:
         if searches >= MAX_TEXT_SEARCHES:
@@ -148,19 +200,28 @@ def main():
                 places = result.get("places", []) or []
         except urllib.error.HTTPError as e:
             errors += 1
-            print("   Maps request failed; query skipped")
+            print(f"   Maps request failed ({type(e).__name__}); query skipped")
             continue
         except Exception as e:
             errors += 1
-            print("   Maps request failed; query skipped")
+            print(f"   Maps request failed ({type(e).__name__}); query skipped")
             continue
 
         print(f"Search complete: {len(places)} public results")
+        if not places:
+            zero_result_queries += 1
         for place in places:
             place_id = place.get("id", "")
             name = str((place.get("displayName") or {}).get("text", "")).strip()
             if not place_id or not name:
                 continue
+            if details < MAX_DETAIL_CALLS:
+                try:
+                    place = place_details(place_id, key) if not use_playwright else playwright_place_details(place)
+                    details += 1
+                except Exception as exc:
+                    errors += 1
+                    print(f"   Place details failed ({type(exc).__name__}); using search result")
             source_url = place.get("url") or place_url(place_id)
             phone = place.get("nationalPhoneNumber") or place.get("internationalPhoneNumber") or ""
             website = place.get("websiteUri") or ""
@@ -170,7 +231,7 @@ def main():
                 "Subscribers": 0,
                 "Videos": 0,
                 "Country": "PK",
-                "City": next((c for c in ["Islamabad", "Rawalpindi", "Lahore", "Karachi"] if c.casefold() in str(address).casefold()), ""),
+                "City": next((c for c in ["Islamabad", "Rawalpindi", "Lahore", "Karachi"] if c.casefold() in str(address).casefold()), "") or city_from_query(query),
                 "Levels Taught": ", ".join(lvl for lvl in ["O level", "A level", "Matric", "FSc"] if lvl.casefold() in (name + " " + str(address)).casefold()),
                 "Phone": str(phone).strip(),
                 "Email": "",
@@ -191,6 +252,8 @@ def main():
 
     if not rows:
         print(f"Google Maps: no rows added (errors: {errors})")
+        if searches and zero_result_queries == searches:
+            print(f"WARNING: Google Maps returned zero results for all {searches} queries")
         return 0
 
     new_df = pd.DataFrame(rows)
@@ -217,7 +280,7 @@ def main():
         ]
         added = int(sum(is_new))
         kept = len(old)
-        merged = pd.concat([new_df[pd.Series(is_new)], old], ignore_index=True)
+        merged = pd.concat([new_df.loc[pd.Series(is_new, index=new_df.index)], old], ignore_index=True)
     else:
         added = len(new_df)
         merged = new_df

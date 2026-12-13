@@ -4,7 +4,6 @@ import re
 import sys
 import time
 import pandas as pd
-from pathlib import Path
 from googleapiclient.discovery import build
 
 if sys.platform == "win32":
@@ -12,6 +11,7 @@ if sys.platform == "win32":
 
 from dotenv import load_dotenv
 from paths import ENV_FILE, LEADS_DIR, LEADS_FILE, BACKUP_DIR, CONFIG_FILE
+from lead_dedupe import has_value
 load_dotenv(ENV_FILE)
 
 API_KEY = os.environ.get("GOOGLE_API_KEY")
@@ -99,6 +99,7 @@ def scrape_youtube_leads():
     all_leads = []
     seen_channel_ids = set()  # avoid duplicates
     skipped_no_contact = 0
+    zero_result_queries = 0
     
     for query in SEARCH_QUERIES:
         q_new = q_dup = q_skip = 0
@@ -123,6 +124,8 @@ def scrape_youtube_leads():
                     seen_channel_ids.add(cid)
                 else:
                     q_dup += 1
+            if not search_response.get("items", []):
+                zero_result_queries += 1
             
             if not channel_ids:
                 print(f"Searching: '{query}'... found 0 new, {q_dup} duplicates, 0 skipped no contact")
@@ -203,6 +206,8 @@ def scrape_youtube_leads():
     # ============================================================
     if not all_leads:
         print("\nNo leads found. Check your API key.")
+        if SEARCH_QUERIES and zero_result_queries == len(SEARCH_QUERIES):
+            print(f"WARNING: YouTube returned zero results for all {len(SEARCH_QUERIES)} queries")
         return
     
     df = pd.DataFrame(all_leads)
@@ -240,11 +245,12 @@ def scrape_youtube_leads():
     # Summary
     print("\n" + "=" * 50)
     print(f"DONE - {len(df)} leads scraped")
+    print(f"FOUND (before history dedupe): {before_dedupe}")
     print(f"HOT:  {len(df[df['Lead Quality'] == 'Hot'])}")
     print(f"WARM: {len(df[df['Lead Quality'] == 'Warm'])}")
     print(f"COLD: {len(df[df['Lead Quality'] == 'Cold'])}")
-    print(f"EMAIL:    {len(df[df['Email'] != ''])}")
-    print(f"WHATSAPP: {len(df[df['WhatsApp'] != ''])}")
+    print(f"HAS EMAIL: {int(df['Email'].map(has_value).sum())}")
+    print(f"WHATSAPP: {int(df['WhatsApp'].map(has_value).sum())}")
     print(f"SKIPPED (no contact info): {skipped_no_contact}")
     print(f"\nSAVED to: {output_file}")
     print("=" * 50)

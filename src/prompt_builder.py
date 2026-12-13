@@ -43,7 +43,6 @@ def _first_fact(lead):
 
 def sample_message(lead):
     """Deterministic fake message used by fake mode and offline checks."""
-    name=str(lead.get("channel_name", "")).strip()
     target="academies" if str(lead.get("lead_type", "academy"))=="academy" else "education providers"
     offer=OFFER_SENTENCE if target=="academies" else f"At Mentis AI we build websites, AI automations and custom software for {target} at affordable prices."
     return "Assalam o Alaikum,\n\n"+_first_fact(lead)+"\n"+offer+"\n"+_example(lead)+"\nWould a short call be useful?\n\nAsjad from Mentis AI"

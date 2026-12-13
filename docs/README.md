@@ -22,6 +22,7 @@ Useful commands from the repository root:
 ```powershell
 $env:PYTHONPATH = (Join-Path (Get-Location) 'src')
 python src/run_pipeline.py --fake --dry-run --skip-scrape
+python src/run_pipeline.py --no-send
 python tests/check_regen.py
 python tests/check_llm_failover.py
 python tests/check_send_rules.py
@@ -50,10 +51,13 @@ They prevent duplicate contact and honor opt-outs.
 The target cities and search queries are in `config/config.json`. The pipeline
 checks Google Maps through Places API when `GOOGLE_PLACES_API_KEY` is available;
 otherwise it uses public Google Maps pages with Playwright. It also uses the
-YouTube Data API, public LinkedIn search results without login, and each
+YouTube Data API and each
 candidate website's public contact/about/admissions pages. Captchas and blocked
 pages are skipped and logged locally. The scraper records an email only when
 it is visible on a checked page; it does not guess addresses.
+
+Use `--no-send` for a scrape and filter run that also skips message generation
+and the email sender.
 
 Candidates must have evidence of a target education level and a supported
 Pakistani city. Exclusions include foreign locations, IELTS-only content,

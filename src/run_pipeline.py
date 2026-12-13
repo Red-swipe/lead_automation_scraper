@@ -11,27 +11,24 @@ Each stage is guarded: an error prints the traceback and the next safe stage
 continues. No .env values are ever printed. Existing data is never deleted.
 """
 import sys
-import traceback
 import subprocess
-from pathlib import Path
 
 import pandas as pd
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace", line_buffering=True)
 
-from paths import ROOT, SRC_DIR, LEADS_DIR, REVIEW_FILE, DRYRUN_FILE
+from paths import ROOT, SRC_DIR, REVIEW_FILE, DRYRUN_FILE
+from lead_dedupe import has_value as _has_value
 
 BASE = ROOT
 
-from send_emails import (skip_reason, load_do_not_contact,
-                         load_already_contacted, load_live_sent, load_config,
-                         send_sort_key, build_batch, count_sent_today)
-from validate_message import validate_from_row
+from send_emails import load_config
 
 LIVE = "--live" in sys.argv
 FAKE = "--fake" in sys.argv
 DRY_RUN = "--dry-run" in sys.argv
+NO_SEND = "--no-send" in sys.argv
 SKIP_SCRAPE = "--skip-scrape" in sys.argv
 
 
@@ -51,8 +48,8 @@ def stage(stage_fn):
     """Run a stage, printing the traceback on error and continuing."""
     try:
         return stage_fn()
-    except Exception:
-        print("\n[STAGE ERROR] stage failed; saved data retained, continuing safely.")
+    except Exception as exc:
+        print(f"\n[STAGE ERROR] {type(exc).__name__}; saved data retained, continuing safely.")
         return None
 
 
@@ -67,7 +64,7 @@ def stage_find_leads():
     if SKIP_SCRAPE:
         print("Scrape skipped (--skip-scrape). Using existing lead data.")
         return
-    for label, script in (("Google Maps", "maps_scraper.py"), ("YouTube", "scraper.py"), ("LinkedIn public results", "linkedin_scraper.py")):
+    for label, script in (("Google Maps", "maps_scraper.py"), ("YouTube", "scraper.py")):
         print(f"--- {label} ---")
         rc = run_script(script)
         if rc.returncode != 0:
@@ -76,7 +73,9 @@ def stage_find_leads():
 
 def stage_filter():
     banner("[3/6] FILTERING (relevance)")
-    args = ["--no-llm", "--fake"] if FAKE else []
+    args = ["--no-llm"] if NO_SEND else []
+    if FAKE:
+        args.append("--fake")
     rc = run_script("lead_quality.py", args)
     if rc.returncode != 0:
         print(f"Relevance stage exited with code {rc.returncode}, continuing.")
@@ -89,6 +88,14 @@ def stage_filter():
         unknown = df[rel == "?"]
         if len(unknown):
             print(f"Rows needing a manual verdict: {len(unknown)}")
+        email_mask = df.get("Email", pd.Series(index=df.index, dtype=object)).map(_has_value)
+        print(f"Found: {len(df)} | has email: {int(email_mask.sum())}")
+        rejected = df[rel == "N"]
+        print("Rejected by reason:")
+        if "Relevance Reason" in rejected:
+            for reason, count in rejected["Relevance Reason"].value_counts(dropna=False).items():
+                print(f"  {reason}: {count}")
+        print(f"Eligible (Relevant Y with email): {int(((rel == 'Y') & email_mask).sum())}")
 
 def stage_websites():
     banner("[2/6] ENRICHING PUBLIC WEBSITE CONTACTS")
@@ -102,6 +109,9 @@ def stage_websites():
 
 def stage_write_messages():
     banner("[4/6] WRITING MESSAGES")
+    if NO_SEND:
+        print("Message generation skipped (--no-send).")
+        return
     args = ["--fake"] if FAKE else []
     if "--max" in sys.argv:
         i = sys.argv.index("--max")
@@ -120,7 +130,7 @@ def stage_review():
     df = load_review()
     relevant = df.get("Relevant", pd.Series(dtype=str)).astype(str).str.upper() == "Y"
     valid = df.get("Validation", pd.Series(dtype=str)).astype(str).str.upper() == "PASS"
-    has_email = df.get("Email", pd.Series(dtype=str)).astype(str).str.strip() != ""
+    has_email = df.get("Email", pd.Series(index=df.index, dtype=object)).map(_has_value)
     ready = df[relevant & valid & has_email]
     cfg = load_config()
     print(f"Review rows: {len(df)} | ready rows: {len(ready)} | daily cap: {cfg.get('daily_cap', 5)}")
@@ -129,6 +139,9 @@ def stage_review():
 
 def stage_send():
     banner("[6/6] SENDING")
+    if NO_SEND:
+        print("Sending disabled (--no-send). No email was sent.")
+        return
     args = []
     if LIVE:
         args.append("--live")

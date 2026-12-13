@@ -41,7 +41,7 @@ if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
 from dotenv import load_dotenv
-from paths import (ENV_FILE, LEADS_DIR, REVIEW_FILE, DRYRUN_FILE, REVIEW_BACKUP, PERSONALIZE_LOG_FILE, BACKUP_DIR, SEND_LOG_FILE, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE)
+from paths import (ENV_FILE, REVIEW_FILE, DRYRUN_FILE, REVIEW_BACKUP, PERSONALIZE_LOG_FILE, SEND_LOG_FILE, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE)
 load_dotenv(ENV_FILE)
 
 BACKUP_LATEST = REVIEW_BACKUP
@@ -231,7 +231,6 @@ def max_per_run(argv, default=MAX_PER_RUN):
 
 # ---------------- run ----------------
 def main():
-    global DRY_RUN_FAKE
     print("\nMentis AI Personalizer v2" + (" (DRY RUN, fake generator)" if DRY_RUN_FAKE else ""))
     print("=" * 60)
 
@@ -318,14 +317,6 @@ def main():
     for idx in eligible_rows:
         row = df.loc[idx]
         name = str(row["Channel Name"]).strip()
-        if is_force(idx, row):
-            why = "forced by --force-names"
-        elif is_message_empty(row):
-            why = "no message yet"
-        elif not message_passes(row):
-            why = "existing message FAILS validation"
-        else:
-            why = f"prompt version {row_version(row) or 'empty'} differs from {PROMPT_VERSION}"
         print("   [eligible] one row")
 
     todo = df.loc[eligible_rows].copy()

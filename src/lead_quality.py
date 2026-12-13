@@ -18,23 +18,30 @@ import os
 import shutil
 import time
 import pandas as pd
-from pathlib import Path
 
 if sys.platform == "win32":
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
 
-from paths import (LEADS_DIR, LEADS_FILE as SOURCE_FILE, MESSAGES_FILE, REVIEW_FILE, DRYRUN_FILE, BACKUP_DIR, CONFIG_FILE, CONFIG_DIR, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, SEND_LOG_FILE)
+from paths import (LEADS_FILE as SOURCE_FILE, MESSAGES_FILE, REVIEW_FILE, DRYRUN_FILE, BACKUP_DIR, CONFIG_FILE, CONFIG_DIR, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, SEND_LOG_FILE)
+from lead_dedupe import identity_keys, own_addresses
 
 OUTPUT_FILE = DRYRUN_FILE if "--fake" in sys.argv else REVIEW_FILE
 OVERRIDE_FILE = CONFIG_DIR / "lead_overrides.json"
-LEVELS = ("O level", "A level", "Matric", "FSc")
+LEVEL_PATTERNS = (("O/A Level", r"\bo\s*/\s*a\s*[- ]?\s*levels?\b"),
+                  ("O Level", r"\bo\s*[- ]?\s*levels?\b"),
+                  ("A Level", r"\ba\s*[- /]?\s*levels?\b"),
+                  ("Matric", r"\bmatric(?:ulation)?\b"),
+                  ("FSc", r"\bf\s*\.?\s*sc\.?\b"),
+                  ("Intermediate", r"\bintermediate\b"),
+                  ("Cambridge", r"\bcambridge\b"))
 EXCLUDE_TERMS = ("ielts", "news", "jobs", "job updates", "vlog", "vlogger", "scholarships", "giveaway")
 
 def _text(row, *columns):
-    return " ".join(str(row.get(c, "") or "") for c in columns if c in row).casefold()
+    return " ".join("" if pd.isna(row.get(c)) else str(row.get(c, ""))
+                    for c in columns if c in row).casefold()
 
 def _quality(row, cities):
-    text = _text(row, "Channel Name", "Description Snippet", "Country", "City", "Levels Taught", "Website Notes")
+    text = _text(row, *row.index)
     try:
         subscribers = int(float(row.get("Subscribers", 0) or 0))
     except (TypeError, ValueError):
@@ -43,13 +50,15 @@ def _quality(row, cities):
         return "N", "Creator exceeds 100,000 subscribers"
     if any(term in text for term in EXCLUDE_TERMS):
         return "N", "Excluded content category"
-    country = str(row.get("Country", "") or "").strip().casefold()
+    country_value = row.get("Country", "")
+    country = "" if pd.isna(country_value) else str(country_value).strip().casefold()
     if country and country not in {"pk", "pakistan"}:
         return "N", "Outside Pakistan target market"
     if any(x in text for x in ("india", "indian", "bangladesh", "bangladeshi")):
         return "N", "Foreign channel or business"
-    level_hits = [level for level in LEVELS if level.casefold() in text or (level == "FSc" and "f.sc" in text)]
-    location_hits = [city for city in cities if str(row.get("City", "") or "").casefold() == city.casefold()]
+    level_hits = [label for label, pattern in LEVEL_PATTERNS if re.search(pattern, text, re.I)]
+    location_hits = [str(city) for city in cities if re.search(
+        r"(?<![a-z])" + re.escape(str(city)) + r"(?![a-z])", text, re.I)]
     pakistan = bool(location_hits) and country in {"pk", "pakistan", ""}
     education = any(term in text for term in ("academy", "academies", "coaching", "tutor", "tuition", "teacher", "school", "teaching", "classes"))
     if level_hits and pakistan and education:
@@ -63,43 +72,48 @@ def _load_overrides():
     try:
         raw = json.loads(OVERRIDE_FILE.read_text(encoding="utf-8"))
         return raw if isinstance(raw, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Lead overrides warning ({type(exc).__name__})")
         return {}
 
-def _identity_keys(row):
-    import re
-    from urllib.parse import urlparse
-    keys=set()
-    email=str(row.get("Email", "") or "").strip().casefold()
-    if "@" in email:
-        keys.add("email:"+email)
-        keys.add("domain:"+email.rsplit("@",1)[1])
-    for value in (row.get("Website", ""), row.get("Website URL", "")):
-        host=urlparse(str(value or "").strip() if "://" in str(value or "") else "https://"+str(value or "").strip()).hostname
-        if host:
-            host=host.lower().removeprefix("www.")
-            keys.add("domain:"+host)
-    phone=re.sub(r"\D", "", str(row.get("Phone", "") or row.get("Phone Number", "") or ""))
-    if len(phone)>=7: keys.add("phone:"+phone)
-    name=re.sub(r"[^a-z0-9]", "", str(row.get("Channel Name", "") or "").casefold())
-    if len(name)>=4: keys.add("name:"+name)
-    return keys
+
+def _without_automatic_duplicate_flag(value):
+    parts = [part.strip() for part in ("" if pd.isna(value) else str(value)).split(";")]
+    kept = []
+    skip_detail = False
+    for part in parts:
+        if "DUPLICATE OR CONTACTED IDENTITY" in part:
+            skip_detail = True
+            continue
+        if skip_detail and part.startswith("suppressed by prior history"):
+            skip_detail = False
+            continue
+        skip_detail = False
+        if part:
+            kept.append(part)
+    return "; ".join(kept)
 
 def _history_keys():
-    import re
     keys=set()
+    ignored_addresses = own_addresses()
     for path in (DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, SEND_LOG_FILE):
         try: lines=path.read_text(encoding="utf-8",errors="ignore").splitlines()
-        except OSError: continue
+        except OSError as exc:
+            print(f"History log warning for {path.name} ({type(exc).__name__})")
+            continue
         for line in lines:
             if path.name == "send_log.txt" and not ("mode=LIVE" in line and "| sent |" in line):
                 continue
             if path.name != "send_log.txt":
                 first=line.split("|",1)[0].strip()
-                normalized=re.sub(r"[^a-z0-9]", "", first.casefold())
-                if len(normalized)>=4: keys.add("name:"+normalized)
+                if not ("@" in first and first.casefold() in ignored_addresses):
+                    normalized=re.sub(r"[^a-z0-9]", "", first.casefold())
+                    if len(normalized)>=4: keys.add("name:"+normalized)
             for email in re.findall(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}",line,re.I):
-                email=email.casefold(); keys.add("email:"+email); keys.add("domain:"+email.rsplit("@",1)[1])
+                email=email.casefold()
+                if email in ignored_addresses:
+                    continue
+                keys.update(identity_keys({"Email": email}))
     return keys
 
 
@@ -111,7 +125,8 @@ def main():
     df["Manual Clear"] = ""
     try:
         cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, json.JSONDecodeError) as exc:
+        print(f"Lead quality configuration warning ({type(exc).__name__})")
         cfg = {}
     cities = cfg.get("cities", ["Islamabad", "Rawalpindi", "Lahore", "Karachi"])
     llm_limit = max(0, int(cfg.get("llm_unclear_limit", 10)))
@@ -134,8 +149,8 @@ def main():
                     if llm_verdict in {"Y", "N"}:
                         verdict = llm_verdict
                         reason = "AI review: " + str(result.get("reason", "unclear case"))[:180]
-            except Exception:
-                pass
+            except Exception as exc:
+                print(f"AI quality fallback ({type(exc).__name__}) for row {i}")
         override = overrides.get(str(row.get("Channel URL", "")).strip(), {})
         if isinstance(override, dict) and str(override.get("Relevant", "")).upper() in {"Y", "N"}:
             verdict = str(override["Relevant"]).upper()
@@ -153,7 +168,7 @@ def main():
     # Dedupe against prior contact history and within this source by all available identities.
     seen = _history_keys()
     for i, row in df.iterrows():
-        keys = _identity_keys(row)
+        keys = identity_keys(row)
         if keys & seen:
             flag = "DUPLICATE OR CONTACTED IDENTITY; suppressed by prior history or an earlier row"
             existing = str(df.loc[i, "Review Flag"] or "").strip()
@@ -161,7 +176,6 @@ def main():
             df.loc[i, "Relevant"] = "N"
             df.loc[i, "Relevance Reason"] = "Identity matches existing contact history or a duplicate"
         seen.update(keys)
-    em = df["Email"].fillna("").astype(str).str.strip()
 
     # --- Email label cleanup (review file only) ------------------------
     # Cells like "Email-name@gmail.com" or "Contact: name@site.com" are not
@@ -206,9 +220,10 @@ def main():
                         old_flags = dict(zip(prev["Channel URL"].astype(str), prev[col]))
                         for i, u in enumerate(df["Channel URL"].astype(str)):
                             old_flag = old_flags.get(u, "")
-                            flag = "" if pd.isna(old_flag) or str(old_flag).strip().lower() == "nan" else str(old_flag).strip()
-                            if flag and not str(df.loc[i, col]).strip():
-                                df.loc[i, col] = flag
+                            flag = "" if pd.isna(old_flag) else _without_automatic_duplicate_flag(old_flag)
+                            if flag:
+                                current = _without_automatic_duplicate_flag(df.loc[i, col])
+                                df.loc[i, col] = "; ".join(x for x in (current, flag) if x)
             for _, r in prev.iterrows():
                 m = "" if pd.isna(r.get("Outreach Message", "")) else str(r["Outreach Message"]).strip()
                 u = str(r.get("Channel URL", ""))
@@ -223,7 +238,7 @@ def main():
                 if m:
                     raw_by_url[u] = m
         except Exception as e:
-            print(f"Note: could not read {f.name}: {e}")
+            print(f"Note: could not read {f.name} ({type(e).__name__})")
     matched = df["Channel URL"].astype(str).map(lambda u: u in msg_by_url)
     # Old Message preserves EVERY original value (valid or error) and is
     # never overwritten later. Outreach Message starts from valid ones only.

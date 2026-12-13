@@ -1,5 +1,4 @@
 """Read-only aggregate lead status; never prints lead identity details."""
-from pathlib import Path
 import os
 import pandas as pd
 from dotenv import load_dotenv
