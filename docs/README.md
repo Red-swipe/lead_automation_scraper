@@ -59,7 +59,7 @@ Candidates must have evidence of a target education level and a supported
 Pakistani city. Exclusions include foreign locations, IELTS-only content,
 news, jobs, vloggers, and YouTube channels above 100,000 subscribers. Existing
 contact history is included in deduplication. Unclear cases can be marked
-manually in the ignored `data/leads/lead_overrides.json` using source URL keys
+manually in the `config/lead_overrides.json` using source URL keys
 and Y/N decisions; unresolved cases remain pending.
 
 ## Messages and providers
