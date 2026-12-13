@@ -33,14 +33,14 @@ from dotenv import load_dotenv
 from prompt_builder import subject_for
 from validate_message import validate_from_row, label_prefix
 
-from paths import (ROOT, ENV_FILE, CONFIG_FILE, REVIEW_FILE, SEND_LOG_FILE, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, WHATSAPP_ONLY_FILE, LEADS_DIR)
+from paths import (ROOT, ENV_FILE, CONFIG_FILE, REVIEW_FILE, SEND_LOG_FILE, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, WHATSAPP_ONLY_FILE, LEADS_DIR, DRYRUN_FILE)
 SCRIPT_DIR = ROOT
 load_dotenv(ENV_FILE)
 LOG_FILE = SEND_LOG_FILE
 DO_NOT_CONTACT = DO_NOT_CONTACT_FILE
 ALREADY_CONTACTED = ALREADY_CONTACTED_FILE
 
-DEFAULT_CONFIG = {"daily_cap": 3, "min_delay_seconds": 120, "max_delay_seconds": 300}
+DEFAULT_CONFIG = {"daily_cap": 5, "max_emails_per_run": 5, "min_delay_seconds": 180, "max_delay_seconds": 240}
 
 TEST_MODE = True          # default path is always TEST; --live is the only live path
 LIVE_REQUESTED = "--live" in sys.argv
@@ -58,6 +58,20 @@ SENDER_EMAIL = "menttis.ai@gmail.com"
 EMAIL_RE = re.compile(r"^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$")
 PRIORITY_ORDER = {"P1": 0, "P2": 1, "P3": 2}
 
+
+MAX_DAILY_SENDS = 5
+MIN_SEND_DELAY = 180
+MAX_SEND_DELAY = 240
+
+def capped_live_batch(batch, cfg, sent_today):
+    configured_cap=max(0,min(MAX_DAILY_SENDS,int(cfg.get("daily_cap",5))))
+    run_cap=max(0,min(MAX_DAILY_SENDS,int(cfg.get("max_emails_per_run",5))))
+    return list(batch[:max(0,min(configured_cap-int(sent_today),run_cap))])
+
+def delay_bounds(cfg):
+    minimum=max(MIN_SEND_DELAY,min(MAX_SEND_DELAY,int(cfg.get("min_delay_seconds",MIN_SEND_DELAY))))
+    maximum=max(minimum,min(MAX_SEND_DELAY,int(cfg.get("max_delay_seconds",MAX_SEND_DELAY))))
+    return minimum,maximum
 
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
@@ -300,9 +314,8 @@ def write_whatsapp_only(df):
 
 def main():
     cfg = load_config()
-    daily_cap = int(cfg.get("daily_cap", 3))
-    min_delay = int(cfg.get("min_delay_seconds", 120))
-    max_delay = int(cfg.get("max_delay_seconds", 300))
+    daily_cap = max(0, min(MAX_DAILY_SENDS, int(cfg.get("daily_cap", 5))))
+    min_delay, max_delay = delay_bounds(cfg)
 
     live = LIVE_REQUESTED and not DRY_RUN
     print("\nMentis AI - Email Sender (Gmail SMTP)")
@@ -310,10 +323,11 @@ def main():
     print(f"Mode: {'LIVE (real leads)' if live else ('DRY RUN (nothing sent)' if DRY_RUN else 'TEST (your own address only)')}")
     print(f"Config: daily_cap={daily_cap}, delay {min_delay}-{max_delay}s")
 
-    if not REVIEW_FILE.exists():
-        print(f"\nERROR: {REVIEW_FILE.name} not found.")
+    review_file = DRYRUN_FILE if "--fake" in sys.argv and DRYRUN_FILE.exists() else REVIEW_FILE
+    if not review_file.exists():
+        print(f"\nERROR: {review_file.name} not found.")
         return 1
-    df = pd.read_excel(REVIEW_FILE)
+    df = pd.read_excel(review_file)
     write_whatsapp_only(df)
 
     batch = build_batch(df)
@@ -346,7 +360,7 @@ def main():
         return 0
 
     if live:
-        sendable = batch[:remaining_cap]
+        sendable = capped_live_batch(batch, cfg, sent_today)
         print(f"\nLIVE batch ({len(sendable)} email(s), ordered P1 then P2 then P3):")
         for i, row in enumerate(sendable, 1):
             name = str(row["Channel Name"]).strip()
