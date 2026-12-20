@@ -29,6 +29,7 @@ from validate_message import DASH_CHARS
 load_dotenv(ENV_FILE)
 
 DEFAULT_DIGEST_RECIPIENT = "asjadabbas008@gmail.com"
+DEFAULT_DIGEST_MAX = 15
 OUTPUTS_DIR = ROOT / "outputs"
 PREVIEW_HTML_FILE = OUTPUTS_DIR / "whatsapp_digest_preview.html"
 DIGEST_LOG_FILE = LOG_DIR / "whatsapp_digest.log"
@@ -81,6 +82,16 @@ def log_digest(event, detail=""):
 
 def get_digest_recipient():
     return (os.environ.get("WHATSAPP_DIGEST_RECIPIENT") or "").strip() or DEFAULT_DIGEST_RECIPIENT
+
+
+def get_digest_max():
+    raw = (os.environ.get("WHATSAPP_DIGEST_MAX") or "").strip()
+    if not raw:
+        return DEFAULT_DIGEST_MAX
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return DEFAULT_DIGEST_MAX
 
 
 def ensure_whatsapp_columns(df):
@@ -465,16 +476,17 @@ def _already_sent_in_digest(row):
 def prepare_digest_leads(df, emailed_urls=None, llm_fn=None, fake=False, max_ready=None):
     """Prepare ready and manual-check lead dicts from review DataFrame.
 
+    - Only includes leads emailed in the current run (Channel URL in emailed_urls).
     - Leads already marked link_sent_in_digest are skipped (never resent).
-    - Leads emailed this run appear first.
+    - Ready links are capped by max_ready (defaults to WHATSAPP_DIGEST_MAX, 15).
     - Updates df columns (raw_phone, whatsapp_number, whatsapp_message,
       whatsapp_status) in place.
     """
     ensure_whatsapp_columns(df)
-    emailed_set = {_clean_cell(u) for u in (emailed_urls or ())}
+    emailed_set = {_clean_cell(u) for u in (emailed_urls or ()) if _clean_cell(u)}
+    cap = get_digest_max() if max_ready is None else max(0, int(max_ready))
 
-    emailed_indices = []
-    other_indices = []
+    ordered_indices = []
     for idx, row in df.iterrows():
         if _clean_cell(row.get("Relevant")).upper() != "Y":
             continue
@@ -482,12 +494,8 @@ def prepare_digest_leads(df, emailed_urls=None, llm_fn=None, fake=False, max_rea
             continue
         url = _clean_cell(row.get("Channel URL"))
         if url and url in emailed_set:
-            emailed_indices.append(idx)
-        else:
-            other_indices.append(idx)
+            ordered_indices.append(idx)
 
-    # Process leads emailed this run first.
-    ordered_indices = emailed_indices + other_indices
     ready_leads = []
     manual_leads = []
 
@@ -495,8 +503,7 @@ def prepare_digest_leads(df, emailed_urls=None, llm_fn=None, fake=False, max_rea
         row = df.loc[idx]
         name = _clean_cell(row.get("Channel Name"))
         city = _clean_cell(row.get("City"))
-        url = _clean_cell(row.get("Channel URL"))
-        email_status = "Emailed this run" if url and url in emailed_set else "Not emailed"
+        email_status = "Emailed this run"
 
         raw_existing = _clean_cell(row.get("raw_phone"))
         wa_existing = _clean_cell(row.get("whatsapp_number"))
@@ -528,7 +535,7 @@ def prepare_digest_leads(df, emailed_urls=None, llm_fn=None, fake=False, max_rea
             })
             continue
 
-        if max_ready is not None and len(ready_leads) >= max_ready:
+        if len(ready_leads) >= cap:
             continue
 
         df.at[idx, "whatsapp_number"] = norm

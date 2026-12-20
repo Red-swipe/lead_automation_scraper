@@ -97,8 +97,10 @@ Pakistani mobile lead gets a tappable green `Open WhatsApp` button using a
 `wa.me` link with a short pretyped message. Nothing is sent automatically on
 WhatsApp.
 
-- New env variable: `WHATSAPP_DIGEST_RECIPIENT` (defaults to
-  `asjadabbas008@gmail.com` when omitted).
+- New env variables: `WHATSAPP_DIGEST_RECIPIENT` (defaults to
+  `asjadabbas008@gmail.com` when omitted) and `WHATSAPP_DIGEST_MAX` (caps how
+  many leads appear in a digest, defaults to `15`).
+- Only leads emailed in the current run are included in the digest.
 - Tracking columns added safely to the review workbook: `raw_phone`,
   `whatsapp_number`, `whatsapp_message`, `whatsapp_link_sent_at`, and
   `whatsapp_status` (`link_ready`, `link_sent_in_digest`, `no_whatsapp`).

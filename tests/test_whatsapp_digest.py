@@ -172,10 +172,16 @@ class DigestBuilderAndDedupeTests(unittest.TestCase):
         ])
 
         ready, manual = wd.prepare_digest_leads(
-            df, emailed_urls=["https://example.com/4"], fake=True
+            df,
+            emailed_urls=[
+                "https://example.com/2",
+                "https://example.com/3",
+                "https://example.com/4",
+            ],
+            fake=True,
         )
-        # Dedupe: Already Sent Academy excluded
-        self.assertEqual([r["name"] for r in ready], ["Emailed Academy", "First Academy"])
+        # Only leads emailed this run are included; Already Sent Academy excluded by dedupe.
+        self.assertEqual([r["name"] for r in ready], ["Emailed Academy"])
         self.assertEqual(ready[0]["email_status"], "Emailed this run")
         self.assertEqual([m["name"] for m in manual], ["Landline Academy"])
         self.assertEqual(manual[0]["raw_phone"], "051-2345678")
@@ -183,7 +189,7 @@ class DigestBuilderAndDedupeTests(unittest.TestCase):
         html_out = wd.build_digest_html("21 Dec 2026", 1, ready, manual)
         self.assertIn("21 Dec 2026", html_out)
         self.assertIn("Emailed Academy", html_out)
-        self.assertIn("First Academy", html_out)
+        self.assertNotIn("First Academy", html_out)
         self.assertIn("Open WhatsApp", html_out)
         self.assertIn("#25D366", html_out)
         self.assertIn("padding:12px 14px", html_out)
@@ -193,11 +199,49 @@ class DigestBuilderAndDedupeTests(unittest.TestCase):
 
         text_out = wd.build_digest_text("21 Dec 2026", 1, ready, manual)
         self.assertIn("Emailed Academy", text_out)
+        self.assertNotIn("First Academy", text_out)
         self.assertIn("https://wa.me/923334445566?text=", text_out)
         self.assertIn("051-2345678", text_out)
 
         self.assertEqual(wd.build_digest_subject("21 Dec 2026", 2), "WhatsApp links, 21 Dec 2026, 2 leads")
         self.assertEqual(wd.build_digest_subject("21 Dec 2026", 1), "WhatsApp links, 21 Dec 2026, 1 lead")
+
+    def test_digest_respects_whatsapp_digest_max_cap_and_current_run_only(self):
+        rows = []
+        emailed_urls = []
+        for i in range(20):
+            url = f"https://example.com/{i}"
+            rows.append({
+                "Channel Name": f"Academy {i}",
+                "Channel URL": url,
+                "City": "Lahore",
+                "Relevant": "Y",
+                "Phone": f"030012345{i:02d}",
+                "WhatsApp": "",
+            })
+            if i < 18:
+                emailed_urls.append(url)
+        df = pd.DataFrame(rows)
+
+        # Default cap is 15 when WHATSAPP_DIGEST_MAX is not set.
+        with patch.dict("os.environ", {}, clear=False):
+            import os
+            os.environ.pop("WHATSAPP_DIGEST_MAX", None)
+            self.assertEqual(wd.get_digest_max(), 15)
+            ready, _manual = wd.prepare_digest_leads(df.copy(), emailed_urls=emailed_urls, fake=True)
+            self.assertEqual(len(ready), 15)
+
+        # Custom WHATSAPP_DIGEST_MAX caps ready leads.
+        with patch.dict("os.environ", {"WHATSAPP_DIGEST_MAX": "3"}):
+            ready, _manual = wd.prepare_digest_leads(df.copy(), emailed_urls=emailed_urls, fake=True)
+            self.assertEqual(len(ready), 3)
+            self.assertEqual([r["name"] for r in ready], ["Academy 0", "Academy 1", "Academy 2"])
+
+        # Leads not emailed in this run are never included.
+        with patch.dict("os.environ", {"WHATSAPP_DIGEST_MAX": "15"}):
+            ready, manual = wd.prepare_digest_leads(df.copy(), emailed_urls=[], fake=True)
+            self.assertEqual(ready, [])
+            self.assertEqual(manual, [])
 
     def test_send_digest_failure_does_not_raise_or_mark_sent(self):
         df = pd.DataFrame([{
