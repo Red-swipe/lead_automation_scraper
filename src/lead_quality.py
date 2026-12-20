@@ -281,6 +281,24 @@ def main():
         for _, row in df.iterrows()
     ]
 
+    # Preserve WhatsApp digest tracking columns safely across rebuilds.
+    from whatsapp_digest import WHATSAPP_COLUMNS, ensure_whatsapp_columns
+    ensure_whatsapp_columns(df)
+    if REVIEW_FILE.exists():
+        try:
+            prev_wa = pd.read_excel(REVIEW_FILE)
+            for col in WHATSAPP_COLUMNS:
+                if col in prev_wa.columns:
+                    old_wa = dict(zip(prev_wa["Channel URL"].astype(str), prev_wa[col]))
+                    for i, u in enumerate(df["Channel URL"].astype(str)):
+                        val = old_wa.get(u, "")
+                        if not pd.isna(val) and str(val).strip().lower() not in ("", "nan", "none"):
+                            if col == "raw_phone" and str(df.at[i, col]).strip():
+                                continue
+                            df.at[i, col] = str(val).strip()
+        except Exception as e:
+            print(f"Note: could not carry WhatsApp tracking columns ({type(e).__name__})")
+
     BACKUP_DIR.mkdir(parents=True, exist_ok=True)
     if OUTPUT_FILE.exists():
         backup=BACKUP_DIR/f"{OUTPUT_FILE.stem}_before_quality_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"

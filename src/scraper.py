@@ -48,10 +48,11 @@ def extract_phone(text):
 def extract_whatsapp(text):
     if not text:
         return ""
-    # Matches Pakistani numbers: 03xx, +923xx, 923xx
+    # Matches Pakistani numbers: 03xx, +923xx, 923xx and wa.me / api.whatsapp.com links
     pattern = r'(?:\+92|92|0)3[0-9]{9}'
-    numbers = re.findall(pattern, text)
-    return ", ".join(set(numbers))
+    wa_links = re.findall(r'(?:api\.whatsapp\.com/send\?(?:[^\s"\'<>]*&)?phone=|wa\.me/)(\+?\d{10,15})', text, re.I)
+    numbers = re.findall(pattern, text) + wa_links
+    return ", ".join(dict.fromkeys(numbers))
 
 # ============================================================
 # HELPER — extract website links from text
@@ -169,6 +170,9 @@ def scrape_youtube_leads():
                 # Qualify the lead
                 quality = qualify_lead(subscribers, description)
                 
+                raw_phone = extract_phone(description) or whatsapp
+                from whatsapp_digest import pick_best_phone
+                raw_phone, wa_norm, _wa_reason = pick_best_phone(listing_phones=[whatsapp, raw_phone])
                 lead = {
                     "Channel Name": channel_name,
                     "Subscribers": subscribers,
@@ -177,6 +181,8 @@ def scrape_youtube_leads():
                     "City": next((c for c in ["Islamabad", "Rawalpindi", "Lahore", "Karachi"] if c.casefold() in description.casefold()), ""),
                     "Levels Taught": ", ".join(lvl for lvl in ["O level", "A level", "Matric", "FSc"] if lvl.casefold() in description.casefold()),
                     "Phone": extract_phone(description),
+                    "raw_phone": raw_phone,
+                    "whatsapp_number": wa_norm or "",
                     "Email": email,
                     "Source URL": channel_url,
                     "Email Source URL": channel_url if email else "",

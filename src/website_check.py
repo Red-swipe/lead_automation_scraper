@@ -10,6 +10,8 @@ from paths import LEADS_FILE, LOG_DIR, CONFIG_FILE, BACKUP_DIR
 TIMEOUT=10
 EMAIL_RE=re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}",re.I)
 PHONE_RE=re.compile(r"(?:\+?92|0)[0-9 ()-]{8,15}")
+TEL_LINK_RE=re.compile(r"href=[\"']tel:([^\"'?#]+)[\"']",re.I)
+WA_LINK_RE=re.compile(r"(?:https?://)?(?:api\.whatsapp\.com/send\?(?:[^\"'\s>]*&)?phone=|wa\.me/)(\+?\d{10,15})",re.I)
 LINK_RE=re.compile(r"contact|about|admission|reach[-_ ]?us",re.I)
 
 def log_skip(url,reason):
@@ -18,8 +20,10 @@ def log_skip(url,reason):
         f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} | website {reason} | {url}\n")
 
 def extract_contact_details(start_url,cities):
+    from whatsapp_digest import pick_best_phone
     urls=[start_url]; host=urlparse(start_url).hostname; seen=set()
-    result={"email":"","email_source":"","phone":"","city":"","levels":"","notes":[]}
+    result={"email":"","email_source":"","phone":"","raw_phone":"","whatsapp_number":"","city":"","levels":"","notes":[]}
+    site_phones=[]
     while urls and len(seen)<3:
         current=urls.pop(0)
         if current in seen:continue
@@ -40,9 +44,15 @@ def extract_contact_details(start_url,cities):
         if not result["email"]:
             found=EMAIL_RE.findall(text)
             if found:result["email"]=found[0].rstrip(".,;:!?)");result["email_source"]=response.url
-        if not result["phone"]:
-            match=PHONE_RE.search(text)
-            if match:result["phone"]=re.sub(r"\s+"," ",match.group(0)).strip()
+        for m in WA_LINK_RE.findall(html):
+            val=re.sub(r"\s+"," ",unescape(m)).strip()
+            if val and val not in site_phones:site_phones.append(val)
+        for m in TEL_LINK_RE.findall(html):
+            val=re.sub(r"\s+"," ",unescape(m)).strip()
+            if val and val not in site_phones:site_phones.append(val)
+        for m in PHONE_RE.findall(text):
+            val=re.sub(r"\s+"," ",m).strip()
+            if val and val not in site_phones:site_phones.append(val)
         if not result["city"]:
             result["city"]=next((c for c in cities if c.casefold() in text.casefold()),"")
         if not result["levels"]:
@@ -50,7 +60,12 @@ def extract_contact_details(start_url,cities):
         for href in re.findall(r"href=[\"']([^\"']+)[\"']",html,re.I):
             link=urljoin(response.url,unescape(href)).split("#",1)[0]; parsed=urlparse(link)
             if parsed.scheme in ("http","https") and parsed.hostname==host and LINK_RE.search(parsed.path) and link not in seen and link not in urls:urls.append(link)
-        if result["email"] and result["phone"] and result["city"] and result["levels"]:break
+        if result["email"] and site_phones and result["city"] and result["levels"]:break
+    if site_phones:
+        raw_phone,norm,_reason=pick_best_phone(site_phones=site_phones)
+        result["raw_phone"]=raw_phone
+        result["phone"]=raw_phone
+        result["whatsapp_number"]=norm or ""
     return result
 
 def main():
@@ -59,7 +74,7 @@ def main():
     BACKUP_DIR.mkdir(parents=True,exist_ok=True)
     backup=BACKUP_DIR/f"mentis_leads_before_website_{time.strftime('%Y%m%d_%H%M%S')}.xlsx"
     shutil.copy2(LEADS_FILE,backup)
-    for col in ("City","Levels Taught","Phone","Email Source URL","Website URL","Website Notes","Website Checked At"):
+    for col in ("City","Levels Taught","Phone","Email Source URL","Website URL","Website Notes","Website Checked At","raw_phone","whatsapp_number","whatsapp_message","whatsapp_link_sent_at","whatsapp_status"):
         if col not in df:df[col]=""
     try:
         cfg=json.loads(CONFIG_FILE.read_text(encoding="utf-8"));cities=cfg.get("cities",[]);limit=int(cfg.get("website_enrichment_limit",25))
@@ -82,6 +97,12 @@ def main():
         elif str(row.get("Email Source URL","") or "").strip()=="" and str(row.get("Email","") or "").strip():
             df.at[i,"Email Source URL"]=str(row.get("Source URL","") or "")
         if not str(row.get("Phone","") or "").strip() and details["phone"]:df.at[i,"Phone"]=details["phone"]
+        if details.get("whatsapp_number"):
+            df.at[i,"raw_phone"]=details["raw_phone"]
+            df.at[i,"whatsapp_number"]=details["whatsapp_number"]
+            if not str(row.get("WhatsApp","") or "").strip():df.at[i,"WhatsApp"]=details["raw_phone"]
+        elif not str(row.get("raw_phone","") or "").strip() and details.get("raw_phone"):
+            df.at[i,"raw_phone"]=details["raw_phone"]
         if not str(row.get("City","") or "").strip() and details["city"]:df.at[i,"City"]=details["city"]
         if not str(row.get("Levels Taught","") or "").strip() and details["levels"]:df.at[i,"Levels Taught"]=details["levels"]
         df.at[i,"Website URL"]=site

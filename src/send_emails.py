@@ -346,8 +346,14 @@ def main():
             answer = ""
         if answer.strip() != f"SEND {len(preview)}":
             print("\nNothing sent.")
-            return 0
-        print(f"\n[dry run] Confirmation accepted for {len(preview)} email(s). Nothing actually sent.")
+        else:
+            print(f"\n[dry run] Confirmation accepted for {len(preview)} email(s). Nothing actually sent.")
+        try:
+            from whatsapp_digest import preview_digest
+            emailed_urls = [str(r.get("Channel URL", "")).strip() for r in preview]
+            preview_digest(review_path=review_file, emailed_urls=emailed_urls, emails_sent=len(preview))
+        except Exception as exc:
+            print(f"[whatsapp-digest] Preview failed ({type(exc).__name__}: {exc})")
         return 0
 
     if not batch:
@@ -380,6 +386,7 @@ def main():
         print("\nTEST mode: sending one internal test message (no lead receives anything).")
 
     sent_count = 0
+    emailed_urls = []
     for i, row in enumerate(sendable, 1):
         name = str(row["Channel Name"]).strip()
         email = str(row["Email"]).strip()
@@ -392,6 +399,8 @@ def main():
             send_email(recipient, subject, body)
             log_line(name, "sent", f"{email} (delivered to {recipient})", mode=mode)
             sent_count += 1
+            if live:
+                emailed_urls.append(str(row.get("Channel URL", "")).strip())
             print(f"   [{mode}] message accepted by SMTP for batch item {i}")
         except smtplib.SMTPException as e:
             log_line(name, "failed", f"{email} | {e}", mode=mode)
@@ -406,6 +415,24 @@ def main():
         if mode == "LIVE" and i < len(sendable):
             delay = random.randint(min_delay, max_delay)
             countdown(delay)
+
+    if mode == "LIVE":
+        try:
+            from whatsapp_digest import send_whatsapp_digest
+            send_whatsapp_digest(
+                df=df,
+                review_path=review_file,
+                emailed_urls=emailed_urls,
+                emails_sent=sent_count,
+                smtp_host=SMTP_HOST,
+                smtp_port=SMTP_PORT,
+                smtp_login=SMTP_LOGIN,
+                smtp_password=SMTP_PASSWORD,
+                sender_name=SENDER_NAME,
+                sender_email=SENDER_EMAIL,
+            )
+        except Exception as exc:
+            print(f"[whatsapp-digest] Error (run still succeeded): {type(exc).__name__}: {exc}")
 
     print("\n" + "=" * 60)
     print(f"DONE - {sent_count} email(s) sent this run in {mode} mode.")

@@ -226,6 +226,9 @@ def main():
             phone = place.get("nationalPhoneNumber") or place.get("internationalPhoneNumber") or ""
             website = place.get("websiteUri") or ""
             address = place.get("formattedAddress") or ""
+            from whatsapp_digest import normalize_pakistani_phone
+            raw_phone = str(phone).strip()
+            wa_norm, _wa_reason = normalize_pakistani_phone(raw_phone)
             rows.append({
                 "Channel Name": name,
                 "Subscribers": 0,
@@ -233,11 +236,13 @@ def main():
                 "Country": "PK",
                 "City": next((c for c in ["Islamabad", "Rawalpindi", "Lahore", "Karachi"] if c.casefold() in str(address).casefold()), "") or city_from_query(query),
                 "Levels Taught": ", ".join(lvl for lvl in ["O level", "A level", "Matric", "FSc"] if lvl.casefold() in (name + " " + str(address)).casefold()),
-                "Phone": str(phone).strip(),
+                "Phone": raw_phone,
+                "raw_phone": raw_phone,
+                "whatsapp_number": wa_norm or "",
                 "Email": "",
                 "Email Source URL": "",
                 "Source URL": source_url,
-                "WhatsApp": "",
+                "WhatsApp": wa_norm or "",
                 "Website": str(website).strip(),
                 "Channel URL": source_url,
                 "Lead Quality": "Warm",

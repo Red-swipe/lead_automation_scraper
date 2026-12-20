@@ -254,6 +254,8 @@ def main():
         if col not in df.columns:
             df[col] = ""
         df[col] = df[col].fillna("").astype(str)
+    from whatsapp_digest import ensure_whatsapp_columns
+    ensure_whatsapp_columns(df)
 
     # Revalidate saved messages. Any stale prompt version remains eligible
     # for regeneration; it is never upgraded by relabeling old text.

@@ -87,3 +87,34 @@ review; do not lower qualification checks to fill a batch. The sender checks
 the do-not-contact list, previously contacted records, prior LIVE sends, the
 daily cap, the explicit `SEND N` confirmation, and stops on SMTP errors.
 The TEST option targets only the configured test mailbox.
+
+## WhatsApp digest
+
+After a live run finishes sending its emails (including the 180 to 240 second
+spacing), the pipeline sends one extra `multipart/alternative` digest email to
+`WHATSAPP_DIGEST_RECIPIENT` (default `asjadabbas008@gmail.com`). Each valid
+Pakistani mobile lead gets a tappable green `Open WhatsApp` button using a
+`wa.me` link with a short pretyped message. Nothing is sent automatically on
+WhatsApp.
+
+- New env variable: `WHATSAPP_DIGEST_RECIPIENT` (defaults to
+  `asjadabbas008@gmail.com` when omitted).
+- Tracking columns added safely to the review workbook: `raw_phone`,
+  `whatsapp_number`, `whatsapp_message`, `whatsapp_link_sent_at`, and
+  `whatsapp_status` (`link_ready`, `link_sent_in_digest`, `no_whatsapp`).
+- Leads already marked `link_sent_in_digest` are never resent in a later digest.
+- Invalid or landline numbers appear in a separate **Needs manual check** table
+  with their raw number and no WhatsApp link.
+- Digest failures are logged to `data/logs/whatsapp_digest.log` and never stop
+  or roll back sent emails.
+
+Preview the digest locally without SMTP or LLM calls:
+
+```powershell
+$env:PYTHONPATH = (Join-Path (Get-Location) 'src')
+python src/send_emails.py --fake --dry-run
+# or directly:
+python src/whatsapp_digest.py
+```
+
+The HTML preview is saved to `outputs/whatsapp_digest_preview.html` (gitignored).
