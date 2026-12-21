@@ -24,15 +24,28 @@ Owner-approved behavior:
 - DRY RUN (--fake) uses a fake generator so the resume, cap and quota-stop
   logic can be tested without calling Gemini.
 """
+import math
 import os
 import re
 import shutil
 import sys
 import time
+import warnings
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
 import pandas as pd
 from pathlib import Path
 
-from llm_client import generate as llm_generate, ProviderUnavailable
+from llm_client import (
+    generate as llm_generate,
+    ProviderUnavailable,
+    classify_error,
+    enforce_llm_gap,
+    get_llm_min_gap,
+)
+from progress import working, wait_with_countdown
 
 from prompt_builder import build_prompt, subject_for, PROMPT_VERSION
 from validate_message import validate_from_row, normalize_terms, label_prefix, clean_email
@@ -48,8 +61,9 @@ BACKUP_LATEST = REVIEW_BACKUP
 LOG_FILE = PERSONALIZE_LOG_FILE
 
 MAX_PER_RUN = 10          # cap per run, configurable
-BACKOFF_BASE = 2          # seconds, transient retries (2s, 4s)
+BACKOFF_BASE = 2          # seconds, server/network retries (2s, 4s)
 MAX_TRANSIENT_ATTEMPTS = 3
+MAX_RATE_LIMIT_WAIT = 70
 REQUEST_TIMEOUT = 60
 
 DRY_RUN_FAKE = "--fake" in sys.argv
@@ -93,22 +107,14 @@ def is_5xx(err_text):
     return any(code in t for code in ("500", "503", "504", "Deadline", "Internal", "Unavailable"))
 
 def _error_category(text):
-    t = str(text).lower()
-    if any(x in t for x in ("rate limit", "rate_limit", "too many requests")):
-        return "rate limit"
-    if any(x in t for x in ("quota", "resource_exhausted", "resourceexhausted", "429")):
-        return "quota"
-    if any(x in t for x in ("401", "403", "invalid or expired key", "api key", "key missing", "unauthorized", "forbidden", "auth")):
-        return "auth"
-    if any(x in t for x in ("timeout", "timed out", "deadline", "readtimeout", "connecttimeout")):
-        return "timeout"
-    if any(x in t for x in ("500", "502", "503", "504", "unavailable", "internal")):
-        return "server/5xx"
-    if any(x in t for x in ("connection", "network", "dns", "ssl")):
-        return "network"
-    return "error"
+    cat, _reason, _retry = classify_error(text)
+    return cat
+
 
 def _describe_provider_failure(err):
+    if isinstance(err, ProviderUnavailable) and getattr(err, "details", None):
+        parts = [f"{prov} ({cat})" for prov, cat, _r, _ra in err.details]
+        return "both providers unavailable: " + ", ".join(parts)
     s = str(err or "")
     if "Both providers unavailable:" in s:
         detail = s.split("Both providers unavailable:", 1)[1].strip()
@@ -125,6 +131,22 @@ def _describe_provider_failure(err):
         if parts:
             return "both providers unavailable: " + ", ".join(parts)
     return f"{type(err).__name__} ({_error_category(s)})"
+
+
+def _print_quota_stop_box(provider_label, error_type, unwritten_count, next_step):
+    lines = [
+        "LLM BATCH STOPPED",
+        f"Provider(s)     : {provider_label}",
+        f"Error type      : {error_type}",
+        f"Leads unwritten : {unwritten_count} (kept eligible for next run)",
+        f"Next step       : {next_step}",
+    ]
+    width = max(len(l) for l in lines) + 4
+    border = "+" + ("-" * width) + "+"
+    print("\n" + border)
+    for l in lines:
+        print("| " + l.ljust(width - 2) + "|")
+    print(border)
 
 # ---------------- generation ----------------
 def real_generate(prompt):
@@ -342,18 +364,11 @@ def main():
             protected_rows.append(name)
 
     if whatsapp_rows:
-        for name in whatsapp_rows:
-            print("   [whatsapp only, skipped] one row")
+        print(f"WhatsApp-only Y leads skipped for email generation: {len(whatsapp_rows)}")
     if ONLY:
-        print(f"   [out of scope this run] {out_of_scope} other Y leads (not in --only-names)")
+        print(f"Out of scope this run (--only-names): {out_of_scope}")
     print(f"Y leads: {len(y)} | eligible for generation: {len(eligible_rows)} | "
           f"protected (current {PROMPT_VERSION} PASS): {len(protected_rows)}")
-
-    # Show why each eligible row qualifies.
-    for idx in eligible_rows:
-        row = df.loc[idx]
-        name = str(row["Channel Name"]).strip()
-        print("   [eligible] one row")
 
     todo = df.loc[eligible_rows].copy()
 
@@ -362,10 +377,7 @@ def main():
 
     def finalize(code=0):
         """Atomic save, then assert the current-version PASS count did not drop."""
-        if DRY_RUN_FAKE:
-            save_atomic(df, out_file)
-        else:
-            save_atomic(df, out_file)
+        save_atomic(df, out_file)
         pass_after = current_version_pass_count(df)
         print(f"\nPASS with {PROMPT_VERSION} before: {pass_before} | after: {pass_after}")
         if pass_after < pass_before:
@@ -377,12 +389,25 @@ def main():
         return code
 
     # One provider-chain test call before the batch.
-    if not DRY_RUN_FAKE:
+    if not DRY_RUN_FAKE and len(batch):
         try:
-            _test_text, test_provider = llm_generate("Reply with the single word: ready")
+            with working("Checking LLM providers") as prog:
+                _test_text, test_provider = llm_generate("Reply with the single word: ready")
+                prog.update(detail=test_provider)
             print(f"Provider chain test call OK ({test_provider})")
         except ProviderUnavailable as exc:
-            print(f"Provider failure: {type(exc).__name__}")
+            cat = getattr(exc, "category", _error_category(str(exc)))
+            prov = getattr(exc, "provider", "") or "gemini,groq"
+            if cat in ("daily_quota", "rate_limit", "auth"):
+                next_step = (
+                    "Check GEMINI_API_KEY and GROQ_API_KEY in config/.env."
+                    if cat == "auth"
+                    else "Wait about 10 minutes and run again (daily quota may reset tomorrow)."
+                )
+                _print_quota_stop_box(prov, cat.replace("_", " "), len(batch), next_step)
+                log_line("-", "-", "stopped", f"{prov} ({cat})")
+                return finalize(0)
+            print(f"Provider failure: {_describe_provider_failure(exc)}")
             return finalize(1)
 
     fake_state = {"calls": 0}
@@ -390,112 +415,132 @@ def main():
         fake_state["quota_after"] = 3
     done = 0
     failed_rows = []
-    for i, (idx, row) in enumerate(batch.iterrows(), 1):
-        name = str(row["Channel Name"]).strip()
-        url = str(row["Channel URL"])
-        # Every batch row has an email (eligibility rule), so this is always email.
-        is_whatsapp = not has_email(row)
-        lead = {
-            "channel_name": name,
-            "subscribers": row.get("Subscribers", 0) or 0,
-            "niche": str(row.get("Found Via Query", "education")),
-            "description": str(row.get("Description Snippet", "")),
-            "has_email": not is_whatsapp,
-            "website_notes": str(row.get("Website Notes", "")),
-            "website": str(row.get("Website", "") or row.get("Website URL", "")),
-            "city": str(row.get("City", "")),
-            "levels_taught": str(row.get("Levels Taught", "")),
-        }
-        print(f"\nWriting message for batch item {i}/{len(batch)}...", end=" ", flush=True)
+    quota_stopped = False
 
-        prompt = build_prompt(lead)
-        message = None
-        provider_for_message = "fake"
-        best = None  # (ok, reasons, message, prompt)
-        for attempt in range(1, MAX_TRANSIENT_ATTEMPTS + 1):
-            try:
-                if DRY_RUN_FAKE:
-                    message = fake_generate(prompt, fake_state, lead)
-                else:
-                    message = real_generate(prompt)
-                    provider_for_message = LAST_PROVIDER
-                break
-            except Exception as e:
-                err = str(e)
-                is_transient = isinstance(e, ProviderUnavailable) or is_5xx(err)
-                if is_transient and attempt < MAX_TRANSIENT_ATTEMPTS:
-                    delay = BACKOFF_BASE * (2 ** (attempt - 1))
-                    print(f"   [retry {attempt}/{MAX_TRANSIENT_ATTEMPTS - 1}] transient failure, backing off {delay}s")
-                    time.sleep(delay)
-                    continue
-                if isinstance(e, ProviderUnavailable):
+    def _classify_exc(exc):
+        if isinstance(exc, ProviderUnavailable):
+            return exc.category, getattr(exc, "provider", "") or "gemini,groq", getattr(exc, "retry_after", None)
+        cat, _r, ra = classify_error(str(exc))
+        return cat, "provider", ra
+
+    def _call_llm(prompt_text):
+        if DRY_RUN_FAKE:
+            return fake_generate(prompt_text, fake_state, lead), "fake"
+        return real_generate(prompt_text), LAST_PROVIDER
+
+    with working("Writing messages", total=len(batch)) as prog:
+        for i, (idx, row) in enumerate(batch.iterrows(), 1):
+            prog.update(current=i, detail="starting")
+            name = str(row["Channel Name"]).strip()
+            url = str(row["Channel URL"])
+            is_whatsapp = not has_email(row)
+            lead = {
+                "channel_name": name,
+                "subscribers": row.get("Subscribers", 0) or 0,
+                "niche": str(row.get("Found Via Query", "education")),
+                "description": str(row.get("Description Snippet", "")),
+                "has_email": not is_whatsapp,
+                "website_notes": str(row.get("Website Notes", "")),
+                "website": str(row.get("Website", "") or row.get("Website URL", "")),
+                "city": str(row.get("City", "")),
+                "levels_taught": str(row.get("Levels Taught", "")),
+            }
+
+            prompt = build_prompt(lead)
+            message = None
+            provider_for_message = "fake"
+            rate_limit_retried = False
+            transient_attempt = 0
+
+            while True:
+                try:
+                    message, provider_for_message = _call_llm(prompt)
+                    prog.update(current=i, detail=provider_for_message.split(":")[0])
+                    break
+                except Exception as e:
+                    cat, prov, retry_after = _classify_exc(e)
+                    if cat == "rate_limit" and not rate_limit_retried:
+                        rate_limit_retried = True
+                        wait_secs = min(MAX_RATE_LIMIT_WAIT, max(5, int(math.ceil(retry_after or 60))))
+                        wait_with_countdown(wait_secs, label="Rate limit wait")
+                        continue
+                    if cat in ("daily_quota", "rate_limit", "auth"):
+                        unwritten = len(batch) - i + 1
+                        next_step = (
+                            "Check GEMINI_API_KEY and GROQ_API_KEY in config/.env."
+                            if cat == "auth"
+                            else "Wait about 10 minutes and run again (or wait for daily quota reset)."
+                        )
+                        log_line(url, name, "stopped", f"{prov} ({cat})")
+                        _print_quota_stop_box(prov, cat.replace("_", " "), unwritten, next_step)
+                        quota_stopped = True
+                        message = None
+                        break
+                    if cat in ("server", "network", "timeout") and transient_attempt < (MAX_TRANSIENT_ATTEMPTS - 1):
+                        transient_attempt += 1
+                        delay = BACKOFF_BASE * (2 ** (transient_attempt - 1))
+                        time.sleep(delay)
+                        continue
                     summary = _describe_provider_failure(e)
                     log_line(url, name, "skipped", summary)
-                    print(f"   [skipped] {summary}")
+                    print(f"Message {i} of {len(batch)} skipped ({summary})")
                     failed_rows.append((url, name, summary))
                     message = None
                     break
-                if is_daily_quota_429(err):
-                    summary = f"quota ({type(e).__name__})"
-                    log_line(url, name, "skipped", summary)
-                    print(f"   [skipped] {summary}")
-                    failed_rows.append((url, name, summary))
-                    message = None
+
+            if quota_stopped:
+                break
+            if message is None:
+                continue
+
+            message = normalize_terms(message)
+
+            # Auto retry: up to 2 more regenerations, failure reasons added to prompt.
+            ok, reasons = validate_from_row(row, message)
+            best = (ok, reasons, message, prompt, provider_for_message)
+            for regen in range(1, 3):
+                if best[0]:
                     break
-                log_line(url, name, "failed", type(e).__name__)
-                print(f"   [failed] {type(e).__name__}")
-                failed_rows.append((url, name, type(e).__name__))
-                break
-
-        if message is None:
-            continue
-
-        message = normalize_terms(message)
-
-        # Auto retry: up to 2 more regenerations, failure reasons added to prompt.
-        ok, reasons = validate_from_row(row, message)
-        best = (ok, reasons, message, prompt, provider_for_message)
-        for regen in range(1, 3):
-            if best[0]:
-                break
-            print(f"\n   [regen {regen}/2] fixing: {'; '.join(best[1])[:100]}")
-            retry_prompt = best[3] + (
-                "\n\nIMPORTANT: your previous attempt was rejected for these reasons: "
-                + "; ".join(best[1])
-                + ". Fix ALL of them and return only the corrected message."
-            )
-            try:
-                message = real_generate(retry_prompt) if not DRY_RUN_FAKE else fake_generate(retry_prompt, fake_state, lead)
-                provider_for_message = LAST_PROVIDER if not DRY_RUN_FAKE else "fake"
-            except Exception as e:
-                if isinstance(e, ProviderUnavailable):
+                retry_prompt = best[3] + (
+                    "\n\nIMPORTANT: your previous attempt was rejected for these reasons: "
+                    + "; ".join(best[1])
+                    + ". Fix ALL of them and return only the corrected message."
+                )
+                try:
+                    message, provider_for_message = _call_llm(retry_prompt)
+                    prog.update(current=i, detail=provider_for_message.split(":")[0])
+                except Exception as e:
+                    cat, prov, _ra = _classify_exc(e)
                     summary = _describe_provider_failure(e)
                     log_line(url, name, "regen-skipped", summary)
-                    print(f"   [regen skipped: {summary}]")
+                    if cat in ("daily_quota", "rate_limit", "auth"):
+                        quota_stopped = True
+                        _print_quota_stop_box(prov, cat.replace("_", " "), len(batch) - i, "Wait about 10 minutes and run again.")
                     break
-                print(f"   [regen failed: {type(e).__name__}]")
+                message = normalize_terms(message)
+                ok, reasons = validate_from_row(row, message)
+                prev_ok, prev_reasons, _prev_msg, _prev_prompt, _prev_provider = best
+                if ok or len(reasons) < len(prev_reasons):
+                    best = (ok, reasons, message, retry_prompt, provider_for_message)
+
+            ok, reasons, message, _p, provider_for_message = best
+            preserve_old_message(df, idx)
+            df.loc[idx, "Outreach Message"] = message
+            df.loc[idx, "Validation"] = "PASS" if ok else "FAIL: " + "; ".join(reasons)
+            df.loc[idx, "Subject"] = subject_for(name)
+            df.loc[idx, "Prompt Version"] = PROMPT_VERSION
+            df.loc[idx, "Generated By"] = provider_for_message
+            log_line(url, name, "success" if ok else "success-with-validation-FAIL", "; ".join(reasons)[:120])
+            status_lbl = "PASS" if ok else "FAIL"
+            print(f"Message {i} of {len(batch)} {status_lbl} via {provider_for_message}")
+            save_atomic(df, out_file)   # incremental save (dry run saves to its own copy)
+            done += 1
+            if quota_stopped:
                 break
-            message = normalize_terms(message)
-            ok, reasons = validate_from_row(row, message)
-            prev_ok, prev_reasons, _prev_msg, _prev_prompt, _prev_provider = best
-            # keep the attempt with the fewest failure reasons
-            if ok or len(reasons) < len(prev_reasons):
-                best = (ok, reasons, message, retry_prompt, provider_for_message)
-        ok, reasons, message, _p, provider_for_message = best
-        # Preserve the message being replaced BEFORE overwriting it.
-        preserve_old_message(df, idx)
-        df.loc[idx, "Outreach Message"] = message
-        df.loc[idx, "Validation"] = "PASS" if ok else "FAIL: " + "; ".join(reasons)
-        df.loc[idx, "Subject"] = subject_for(name)
-        df.loc[idx, "Prompt Version"] = PROMPT_VERSION
-        df.loc[idx, "Generated By"] = provider_for_message
-        log_line(url, name, "success" if ok else "success-with-validation-FAIL", "; ".join(reasons)[:120])
-        print(f"done {'PASS' if ok else 'FAIL: ' + '; '.join(reasons)} ({provider_for_message}, prompt {PROMPT_VERSION})")
-        save_atomic(df, out_file)   # incremental save (dry run saves to its own copy)
-        done += 1
 
     print("\n" + "=" * 60)
-    print(f"DONE - generated {done} messages this run, {len(failed_rows)} failed")
+    print(f"DONE - generated {done} messages this run, {len(failed_rows)} failed"
+          + (" (stopped early on quota)" if quota_stopped else ""))
     print(f"Remaining eligible Y email leads: {max(0, len(todo) - done)}")
     print(f"Log: {LOG_FILE}")
     print("No emails were sent. Old messages were never touched.")

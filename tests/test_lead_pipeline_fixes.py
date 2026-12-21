@@ -222,7 +222,7 @@ class PersonalizeContinueOnFailureTests(unittest.TestCase):
                 if "Reply with the single word: ready" in prompt:
                     return "ready", "groq:test"
                 if "Fail First Academy" in prompt:
-                    raise ProviderUnavailable("Both providers unavailable: gemini=429 quota, groq=timeout")
+                    raise ProviderUnavailable("Both providers unavailable: gemini=503 unavailable, groq=timeout")
                 return (
                     "Assalam o Alaikum,\n\n"
                     "Second Success Academy teaches physics for students in Karachi. "

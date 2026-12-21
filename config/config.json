@@ -54,5 +54,6 @@
     "FSc academy and coaching centre in Karachi"
   ],
   "website_enrichment_limit": 50,
-  "llm_unclear_limit": 10
+  "llm_unclear_limit": 10,
+  "llm_min_gap_seconds": 3
 }

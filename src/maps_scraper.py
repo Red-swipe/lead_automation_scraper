@@ -26,13 +26,14 @@ if sys.platform == "win32":
 from dotenv import load_dotenv
 
 from paths import ROOT, ENV_FILE, LEADS_DIR, LEADS_FILE, BACKUP_DIR, CONFIG_FILE, LOG_DIR
+from progress import working
 
 BASE = ROOT
 load_dotenv(ENV_FILE)
 
 MAX_TEXT_SEARCHES = 16
 MAX_DETAIL_CALLS = 60
-TIMEOUT = 20
+TIMEOUT = 30
 _PLAYWRIGHT = None
 _BROWSER = None
 _PUBLIC_PAGE = None
@@ -87,7 +88,7 @@ def place_details(place_id, key):
 def playwright_place_details(place):
     """Open one public Maps place and extract visible contact details."""
     page = _public_page()
-    page.goto(place.get("url", ""), wait_until="domcontentloaded", timeout=10000)
+    page.goto(place.get("url", ""), wait_until="domcontentloaded", timeout=30000)
     page.wait_for_timeout(700)
     def aria(selector):
         element = page.locator(selector).first
@@ -152,9 +153,9 @@ def playwright_search(query):
     url="https://www.google.com/maps/search/"+quote_plus(query)
     page = _public_page()
     try:
-        page.goto(url,wait_until="domcontentloaded",timeout=15000)
+        page.goto(url,wait_until="domcontentloaded",timeout=30000)
         page.wait_for_timeout(1200)
-        body=page.locator("body").inner_text(timeout=5000).casefold()
+        body=page.locator("body").inner_text(timeout=30000).casefold()
         if any(term in body for term in ("captcha", "unusual traffic", "verify you are human")):
             _log_skip(f"Google Maps blocked or captcha; skipped query {query}")
             return []
@@ -186,74 +187,79 @@ def main():
     searches = details = 0
     errors = 0
     zero_result_queries = 0
+    detail_cap_logged = False
+    total_queries = min(len(QUERIES), MAX_TEXT_SEARCHES)
 
-    for query in QUERIES:
-        if searches >= MAX_TEXT_SEARCHES:
-            print(f"Google Maps: search cap of {MAX_TEXT_SEARCHES} reached, stopping searches")
-            break
-        searches += 1
-        try:
-            if use_playwright:
-                places = playwright_search(query)
-            else:
-                result = search_text(query, key)
-                places = result.get("places", []) or []
-        except urllib.error.HTTPError as e:
-            errors += 1
-            print(f"   Maps request failed ({type(e).__name__}); query skipped")
-            continue
-        except Exception as e:
-            errors += 1
-            print(f"   Maps request failed ({type(e).__name__}); query skipped")
-            continue
-
-        print(f"Search complete: {len(places)} public results")
-        if not places:
-            zero_result_queries += 1
-        for place in places:
-            place_id = place.get("id", "")
-            name = str((place.get("displayName") or {}).get("text", "")).strip()
-            if not place_id or not name:
+    with working("Searching Google Maps", total=total_queries) as prog:
+        for query in QUERIES:
+            if searches >= MAX_TEXT_SEARCHES:
+                print(f"Google Maps: search cap of {MAX_TEXT_SEARCHES} reached, stopping searches")
+                break
+            searches += 1
+            prog.update(current=searches, detail=f"{len(rows)} found")
+            try:
+                if use_playwright:
+                    places = playwright_search(query)
+                else:
+                    result = search_text(query, key)
+                    places = result.get("places", []) or []
+            except urllib.error.HTTPError as e:
+                errors += 1
+                _log_skip(f"Google Maps HTTP error ({type(e).__name__}) for query {query}")
                 continue
-            if details < MAX_DETAIL_CALLS:
-                try:
-                    place = place_details(place_id, key) if not use_playwright else playwright_place_details(place)
-                    details += 1
-                except Exception as exc:
-                    errors += 1
-                    print(f"   Place details failed ({type(exc).__name__}); using search result")
-            source_url = place.get("url") or place_url(place_id)
-            phone = place.get("nationalPhoneNumber") or place.get("internationalPhoneNumber") or ""
-            website = place.get("websiteUri") or ""
-            address = place.get("formattedAddress") or ""
-            from whatsapp_digest import normalize_pakistani_phone
-            raw_phone = str(phone).strip()
-            wa_norm, _wa_reason = normalize_pakistani_phone(raw_phone)
-            rows.append({
-                "Channel Name": name,
-                "Subscribers": 0,
-                "Videos": 0,
-                "Country": "PK",
-                "City": next((c for c in ["Islamabad", "Rawalpindi", "Lahore", "Karachi"] if c.casefold() in str(address).casefold()), "") or city_from_query(query),
-                "Levels Taught": ", ".join(lvl for lvl in ["O level", "A level", "Matric", "FSc"] if lvl.casefold() in (name + " " + str(address)).casefold()),
-                "Phone": raw_phone,
-                "raw_phone": raw_phone,
-                "whatsapp_number": wa_norm or "",
-                "Email": "",
-                "Email Source URL": "",
-                "Source URL": source_url,
-                "WhatsApp": wa_norm or "",
-                "Website": str(website).strip(),
-                "Channel URL": source_url,
-                "Lead Quality": "Warm",
-                "Has Contact Info": "Yes" if (phone or website) else "No",
-                "Description Snippet": str(address)[:300],
-                "Found Via Query": f"maps: {query}",
-            })
+            except Exception as e:
+                errors += 1
+                _log_skip(f"Google Maps request failed ({type(e).__name__}) for query {query}")
+                continue
 
-        if details >= MAX_DETAIL_CALLS:
-            print(f"Google Maps: detail cap of {MAX_DETAIL_CALLS} reached")
-        time.sleep(0.2)
+            prog.update(current=searches, detail=f"{len(places)} results")
+            if not places:
+                zero_result_queries += 1
+            for place in places:
+                place_id = place.get("id", "")
+                name = str((place.get("displayName") or {}).get("text", "")).strip()
+                if not place_id or not name:
+                    continue
+                if details < MAX_DETAIL_CALLS:
+                    try:
+                        place = place_details(place_id, key) if not use_playwright else playwright_place_details(place)
+                        details += 1
+                    except Exception as exc:
+                        errors += 1
+                        _log_skip(f"Place details failed ({type(exc).__name__})")
+                elif not detail_cap_logged:
+                    detail_cap_logged = True
+                    print(f"Google Maps: detail cap of {MAX_DETAIL_CALLS} reached")
+                source_url = place.get("url") or place_url(place_id)
+                phone = place.get("nationalPhoneNumber") or place.get("internationalPhoneNumber") or ""
+                website = place.get("websiteUri") or ""
+                address = place.get("formattedAddress") or ""
+                from whatsapp_digest import normalize_pakistani_phone
+                raw_phone = str(phone).strip()
+                wa_norm, _wa_reason = normalize_pakistani_phone(raw_phone)
+                rows.append({
+                    "Channel Name": name,
+                    "Subscribers": 0,
+                    "Videos": 0,
+                    "Country": "PK",
+                    "City": next((c for c in ["Islamabad", "Rawalpindi", "Lahore", "Karachi"] if c.casefold() in str(address).casefold()), "") or city_from_query(query),
+                    "Levels Taught": ", ".join(lvl for lvl in ["O level", "A level", "Matric", "FSc"] if lvl.casefold() in (name + " " + str(address)).casefold()),
+                    "Phone": raw_phone,
+                    "raw_phone": raw_phone,
+                    "whatsapp_number": wa_norm or "",
+                    "Email": "",
+                    "Email Source URL": "",
+                    "Source URL": source_url,
+                    "WhatsApp": wa_norm or "",
+                    "Website": str(website).strip(),
+                    "Channel URL": source_url,
+                    "Lead Quality": "Warm",
+                    "Has Contact Info": "Yes" if (phone or website) else "No",
+                    "Description Snippet": str(address)[:300],
+                    "Found Via Query": f"maps: {query}",
+                })
+
+            time.sleep(0.2)
 
     if not rows:
         print(f"Google Maps: no rows added (errors: {errors})")

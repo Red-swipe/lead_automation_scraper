@@ -6,8 +6,9 @@ from urllib.parse import urljoin,urlparse
 import requests
 import pandas as pd
 from paths import LEADS_FILE, REVIEW_FILE, LOG_DIR, CONFIG_FILE, BACKUP_DIR
+from progress import working
 
-TIMEOUT=10
+TIMEOUT=30
 EMAIL_RE=re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}",re.I)
 PHONE_RE=re.compile(r"(?:\+?92|0)[0-9 ()-]{8,15}")
 TEL_LINK_RE=re.compile(r"href=[\"']tel:([^\"'?#]+)[\"']",re.I)
@@ -79,7 +80,7 @@ def main():
     try:
         cfg=json.loads(CONFIG_FILE.read_text(encoding="utf-8"));cities=cfg.get("cities",[]);limit=int(cfg.get("website_enrichment_limit",25))
     except (OSError,json.JSONDecodeError):cities=[];limit=25
-    checked=skipped=0; now=datetime.now(timezone.utc)
+    checked=no_website=already_checked=0; now=datetime.now(timezone.utc)
     relevant_urls=set()
     if REVIEW_FILE.exists():
         try:
@@ -91,38 +92,42 @@ def main():
     for i,row in df.iterrows():
         site=str(row.get("Website","") or "").strip()
         if not site or site.lower().startswith(("https://whatsapp.com","https://chat.whatsapp.com","https://wa.me","https://t.me")):
-            skipped+=1;continue
+            no_website+=1;continue
         stamp=str(row.get("Website Checked At","") or "").strip()
         if stamp:
+            already_checked+=1
             continue
         is_rel=str(row.get("Relevant","") or "").strip().upper()=="Y" or str(row.get("Channel URL","") or "").strip() in relevant_urls
         no_email=not str(row.get("Email","") or "").strip()
         candidates.append((0 if is_rel else 1,0 if no_email else 1,i,site))
     candidates.sort(key=lambda item:(item[0],item[1],item[2]))
-    for _rel_rank,_email_rank,i,site in candidates:
-        if checked>=limit:break
-        row=df.loc[i]
-        if not site.startswith(("http://","https://")):site="https://"+site
-        details=extract_contact_details(site,cities)
-        if not str(row.get("Email","") or "").strip() and details["email"]:
-            df.at[i,"Email"]=details["email"];df.at[i,"Email Source URL"]=details["email_source"]
-        elif str(row.get("Email Source URL","") or "").strip()=="" and str(row.get("Email","") or "").strip():
-            df.at[i,"Email Source URL"]=str(row.get("Source URL","") or "")
-        if not str(row.get("Phone","") or "").strip() and details["phone"]:df.at[i,"Phone"]=details["phone"]
-        if details.get("whatsapp_number"):
-            df.at[i,"raw_phone"]=details["raw_phone"]
-            df.at[i,"whatsapp_number"]=details["whatsapp_number"]
-            if not str(row.get("WhatsApp","") or "").strip():df.at[i,"WhatsApp"]=details["raw_phone"]
-        elif not str(row.get("raw_phone","") or "").strip() and details.get("raw_phone"):
-            df.at[i,"raw_phone"]=details["raw_phone"]
-        if not str(row.get("City","") or "").strip() and details["city"]:df.at[i,"City"]=details["city"]
-        if not str(row.get("Levels Taught","") or "").strip() and details["levels"]:df.at[i,"Levels Taught"]=details["levels"]
-        df.at[i,"Website URL"]=site
-        df.at[i,"Website Notes"]="; ".join(details["notes"])
-        df.at[i,"Website Checked At"]=now.isoformat(timespec="seconds")
-        checked+=1
+    total_to_check=min(len(candidates),max(0,limit))
+    with working("Enriching websites", total=total_to_check) as prog:
+        for _rel_rank,_email_rank,i,site in candidates:
+            if checked>=limit:break
+            prog.update(current=checked+1, detail="fetching")
+            row=df.loc[i]
+            if not site.startswith(("http://","https://")):site="https://"+site
+            details=extract_contact_details(site,cities)
+            if not str(row.get("Email","") or "").strip() and details["email"]:
+                df.at[i,"Email"]=details["email"];df.at[i,"Email Source URL"]=details["email_source"]
+            elif str(row.get("Email Source URL","") or "").strip()=="" and str(row.get("Email","") or "").strip():
+                df.at[i,"Email Source URL"]=str(row.get("Source URL","") or "")
+            if not str(row.get("Phone","") or "").strip() and details["phone"]:df.at[i,"Phone"]=details["phone"]
+            if details.get("whatsapp_number"):
+                df.at[i,"raw_phone"]=details["raw_phone"]
+                df.at[i,"whatsapp_number"]=details["whatsapp_number"]
+                if not str(row.get("WhatsApp","") or "").strip():df.at[i,"WhatsApp"]=details["raw_phone"]
+            elif not str(row.get("raw_phone","") or "").strip() and details.get("raw_phone"):
+                df.at[i,"raw_phone"]=details["raw_phone"]
+            if not str(row.get("City","") or "").strip() and details["city"]:df.at[i,"City"]=details["city"]
+            if not str(row.get("Levels Taught","") or "").strip() and details["levels"]:df.at[i,"Levels Taught"]=details["levels"]
+            df.at[i,"Website URL"]=site
+            df.at[i,"Website Notes"]="; ".join(details["notes"])
+            df.at[i,"Website Checked At"]=now.isoformat(timespec="seconds")
+            checked+=1
     tmp=LEADS_FILE.with_name(LEADS_FILE.name+".tmp.xlsx");df.to_excel(tmp,index=False);os.replace(tmp,LEADS_FILE)
-    print(f"Website enrichment: {checked} websites checked; {skipped} rows had no usable website; contact data was recorded only when found on a page.")
+    print(f"Websites checked {checked} of {limit} allowed, {no_website} rows have no usable website, {already_checked} already checked.")
     return 0
 
 if __name__=="__main__":raise SystemExit(main())

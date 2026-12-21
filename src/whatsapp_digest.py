@@ -77,8 +77,8 @@ def _clean_cell(value):
     return "" if text.lower() in ("nan", "none") else text
 
 
-def log_digest(event, detail=""):
-    """Append a line to data/logs/whatsapp_digest.log and echo concisely."""
+def log_digest(event, detail="", console_msg=None):
+    """Append full detail to data/logs/whatsapp_digest.log; print only safe summary to console."""
     LOG_DIR.mkdir(parents=True, exist_ok=True)
     ts = time.strftime("%Y-%m-%d %H:%M:%S")
     line = f"{ts} | {event}" + (f" | {detail}" if detail else "")
@@ -87,7 +87,10 @@ def log_digest(event, detail=""):
             f.write(line + "\n")
     except OSError:
         pass
-    print(f"[whatsapp-digest] {event}" + (f": {detail}" if detail else ""))
+    if console_msg:
+        print(f"[whatsapp-digest] {console_msg}")
+    elif event in ("sent", "skipped", "failed"):
+        print(f"[whatsapp-digest] {event}" + (f": {detail}" if detail else ""))
 
 
 def get_digest_recipient():
@@ -888,11 +891,14 @@ def send_whatsapp_digest(df, review_path, emailed_urls, emails_sent,
     Never raises: any failure is logged and returns False so sent emails are
     never rolled back or interrupted.
     """
+    from progress import working
     try:
         run_date_str = time.strftime("%d %b %Y")
-        ready_leads, manual_leads = prepare_digest_leads(
-            df, emailed_urls=emailed_urls, llm_fn=llm_fn, fake=fake
-        )
+        with working("Preparing WhatsApp digest") as prog:
+            ready_leads, manual_leads = prepare_digest_leads(
+                df, emailed_urls=emailed_urls, llm_fn=llm_fn, fake=fake
+            )
+            prog.update(detail=f"{len(ready_leads)} ready")
         if not ready_leads:
             log_digest("skipped", f"0 leads with valid WhatsApp links ({len(manual_leads)} manual check)")
             if review_path:
@@ -904,18 +910,19 @@ def send_whatsapp_digest(df, review_path, emailed_urls, emails_sent,
         text_body = build_digest_text(run_date_str, emails_sent, ready_leads, manual_leads)
         html_body = build_digest_html(run_date_str, emails_sent, ready_leads, manual_leads)
 
-        send_multipart_email(
-            to_email=recipient,
-            subject=subject,
-            text_body=text_body,
-            html_body=html_body,
-            smtp_host=smtp_host,
-            smtp_port=smtp_port,
-            smtp_login=smtp_login,
-            smtp_password=smtp_password,
-            sender_name=sender_name,
-            sender_email=sender_email,
-        )
+        with working("Sending WhatsApp digest", detail=f"{len(ready_leads)} links"):
+            send_multipart_email(
+                to_email=recipient,
+                subject=subject,
+                text_body=text_body,
+                html_body=html_body,
+                smtp_host=smtp_host,
+                smtp_port=smtp_port,
+                smtp_login=smtp_login,
+                smtp_password=smtp_password,
+                sender_name=sender_name,
+                sender_email=sender_email,
+            )
 
         sent_at = time.strftime("%Y-%m-%d %H:%M:%S")
         for lead in ready_leads:
@@ -926,9 +933,12 @@ def send_whatsapp_digest(df, review_path, emailed_urls, emails_sent,
         if review_path:
             _save_df_atomic(df, review_path)
 
+        emailed_cnt = sum(1 for r in ready_leads if not _is_whatsapp_only_lead(r))
+        wa_only_cnt = sum(1 for r in ready_leads if _is_whatsapp_only_lead(r))
         log_digest(
             "sent",
-            f"to={recipient} | ready={len(ready_leads)} | manual={len(manual_leads)} | subject={subject!r}",
+            f"to={recipient} | ready={len(ready_leads)} | emailed={emailed_cnt} | wa_only={wa_only_cnt} | manual={len(manual_leads)} | subject={subject!r}",
+            console_msg=f"sent ({len(ready_leads)} links: {emailed_cnt} emailed, {wa_only_cnt} WhatsApp only; {len(manual_leads)} manual check)",
         )
         return True
     except Exception as exc:
@@ -937,11 +947,12 @@ def send_whatsapp_digest(df, review_path, emailed_urls, emails_sent,
 
 
 def preview_digest(review_path=None, emailed_urls=None, emails_sent=0, output_path=None):
-    """Build preview HTML and print each lead's number, message, and link.
+    """Build preview HTML and print privacy-safe counts and link statuses.
 
     Makes ZERO SMTP connections and ZERO LLM calls.
     """
     from paths import DRYRUN_FILE, REVIEW_FILE
+    from progress import working
 
     source = Path(review_path) if review_path else (REVIEW_FILE if REVIEW_FILE.exists() else DRYRUN_FILE)
     if not source.exists():
@@ -950,33 +961,28 @@ def preview_digest(review_path=None, emailed_urls=None, emails_sent=0, output_pa
 
     df = pd.read_excel(source)
     run_date_str = time.strftime("%d %b %Y")
-    ready_leads, manual_leads = prepare_digest_leads(
-        df, emailed_urls=emailed_urls or [], fake=True
-    )
+    with working("Preparing WhatsApp digest preview") as prog:
+        ready_leads, manual_leads = prepare_digest_leads(
+            df, emailed_urls=emailed_urls or [], fake=True
+        )
+        prog.update(detail=f"{len(ready_leads)} links")
     out = write_digest_preview(run_date_str, emails_sent, ready_leads, manual_leads, output_path=output_path)
 
-    print("\n" + "=" * 60)
-    print(f"WHATSAPP DIGEST PREVIEW (zero SMTP, zero LLM calls)")
-    print(f"Subject: {build_digest_subject(run_date_str, len(ready_leads))}")
-    print(f"Ready links: {len(ready_leads)} | Needs manual check: {len(manual_leads)}")
-    print(f"HTML preview written to: {out}")
-    print("-" * 60)
     emailed_ready = [r for r in ready_leads if not _is_whatsapp_only_lead(r)]
     wa_only_ready = [r for r in ready_leads if _is_whatsapp_only_lead(r)]
-    for title, group in (("Emailed this run", emailed_ready), ("WhatsApp only", wa_only_ready)):
-        if not group:
-            continue
-        print(f"{title} ({len(group)}):")
-        for idx, lead in enumerate(group, 1):
-            print(f"{idx}. {lead['name']} ({lead['city'] or '—'})")
-            print(f"   Number : {lead['whatsapp_number']}")
-            print(f"   Message: {lead['whatsapp_message']}")
-            print(f"   Link   : {lead['whatsapp_link']}")
-    if manual_leads:
-        print("-" * 60)
-        print(f"Needs manual check ({len(manual_leads)}):")
-        for idx, lead in enumerate(manual_leads, 1):
-            print(f"  {idx}. {lead['name']} | raw={lead['raw_phone'] or 'None'} | {lead['reason']}")
+    print("\n" + "=" * 60)
+    print("WHATSAPP DIGEST PREVIEW (zero SMTP, zero LLM calls)")
+    print(f"Subject: {build_digest_subject(run_date_str, len(ready_leads))}")
+    print(
+        f"Ready links: {len(ready_leads)} "
+        f"(Emailed this run: {len(emailed_ready)}, WhatsApp only: {len(wa_only_ready)}) | "
+        f"Needs manual check: {len(manual_leads)}"
+    )
+    print(f"HTML preview written to: {out}")
+    print(f"Full lead details logged to: {DIGEST_LOG_FILE}")
+    for idx, lead in enumerate(ready_leads, 1):
+        sec = "WhatsApp only" if _is_whatsapp_only_lead(lead) else "Emailed"
+        print(f"  Lead {idx} of {len(ready_leads)} [{sec}] ready via {lead.get('provider', 'fallback')}")
     print("=" * 60)
     return out
 

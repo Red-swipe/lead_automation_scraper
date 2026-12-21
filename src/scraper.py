@@ -3,6 +3,11 @@ import json
 import re
 import sys
 import time
+import warnings
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
 import pandas as pd
 from googleapiclient.discovery import build
 
@@ -12,6 +17,7 @@ if sys.platform == "win32":
 from dotenv import load_dotenv
 from paths import ENV_FILE, LEADS_DIR, LEADS_FILE, BACKUP_DIR, CONFIG_FILE
 from lead_dedupe import has_value
+from progress import working
 load_dotenv(ENV_FILE)
 
 API_KEY = os.environ.get("GOOGLE_API_KEY")
@@ -102,110 +108,110 @@ def scrape_youtube_leads():
     skipped_no_contact = 0
     zero_result_queries = 0
     
-    for query in SEARCH_QUERIES:
-        q_new = q_dup = q_skip = 0
-        
-        try:
-            # Step 1: Search for videos matching the query
-            search_response = youtube.search().list(
-                q=query,
-                part="snippet",
-                type="video",
-                maxResults=MAX_RESULTS_PER_QUERY,
-                relevanceLanguage="en",
-                regionCode="PK"
-            ).execute()
+    with working("Searching YouTube", total=len(SEARCH_QUERIES)) as prog:
+        for qi, query in enumerate(SEARCH_QUERIES, 1):
+            prog.update(current=qi, detail=f"{len(all_leads)} leads")
+            q_new = q_dup = q_skip = 0
             
-            # Extract unique channel IDs from search results
-            channel_ids = []
-            for item in search_response.get("items", []):
-                cid = item["snippet"]["channelId"]
-                if cid not in seen_channel_ids:
-                    channel_ids.append(cid)
-                    seen_channel_ids.add(cid)
-                else:
-                    q_dup += 1
-            if not search_response.get("items", []):
-                zero_result_queries += 1
-            
-            if not channel_ids:
-                print(f"Searching: '{query}'... found 0 new, {q_dup} duplicates, 0 skipped no contact")
-                continue
-            
-            # Step 2: Get full channel details (description, subscriber count, etc.)
-            channels_response = youtube.channels().list(
-                part="snippet,statistics,brandingSettings",
-                id=",".join(channel_ids)
-            ).execute()
-            
-            for channel in channels_response.get("items", []):
-                snippet = channel.get("snippet", {})
-                stats = channel.get("statistics", {})
+            try:
+                # Step 1: Search for videos matching the query
+                search_response = youtube.search().list(
+                    q=query,
+                    part="snippet",
+                    type="video",
+                    maxResults=MAX_RESULTS_PER_QUERY,
+                    relevanceLanguage="en",
+                    regionCode="PK"
+                ).execute()
                 
-                channel_name = snippet.get("title", "")
-                description = snippet.get("description", "")
-                country = snippet.get("country", "")
-                channel_url = f"https://www.youtube.com/channel/{channel['id']}"
+                # Extract unique channel IDs from search results
+                channel_ids = []
+                for item in search_response.get("items", []):
+                    cid = item["snippet"]["channelId"]
+                    if cid not in seen_channel_ids:
+                        channel_ids.append(cid)
+                        seen_channel_ids.add(cid)
+                    else:
+                        q_dup += 1
+                if not search_response.get("items", []):
+                    zero_result_queries += 1
                 
-                # Subscriber count (YouTube hides exact count sometimes)
-                try:
-                    subscribers = int(stats.get("subscriberCount", 0))
-                except ValueError:
-                    subscribers = 0
-                
-                video_count = stats.get("videoCount", 0)
-                
-                # Extract contact info
-                email = extract_emails(description)
-                whatsapp = extract_whatsapp(description)
-                website = extract_website(description)
-                
-                # Skip leads with no way to contact them
-                if not email and not whatsapp and not website:
-                    skipped_no_contact += 1
-                    q_skip += 1
-                    print("   [SKIP] contact details were not found on the channel page")
+                if not channel_ids:
                     continue
+                
+                # Step 2: Get full channel details (description, subscriber count, etc.)
+                channels_response = youtube.channels().list(
+                    part="snippet,statistics,brandingSettings",
+                    id=",".join(channel_ids)
+                ).execute()
+                
+                for channel in channels_response.get("items", []):
+                    snippet = channel.get("snippet", {})
+                    stats = channel.get("statistics", {})
+                    
+                    channel_name = snippet.get("title", "")
+                    description = snippet.get("description", "")
+                    country = snippet.get("country", "")
+                    channel_url = f"https://www.youtube.com/channel/{channel['id']}"
+                    
+                    # Subscriber count (YouTube hides exact count sometimes)
+                    try:
+                        subscribers = int(stats.get("subscriberCount", 0))
+                    except ValueError:
+                        subscribers = 0
+                    
+                    video_count = stats.get("videoCount", 0)
+                    
+                    # Extract contact info
+                    email = extract_emails(description)
+                    whatsapp = extract_whatsapp(description)
+                    website = extract_website(description)
+                    
+                    # Skip leads with no way to contact them
+                    if not email and not whatsapp and not website:
+                        skipped_no_contact += 1
+                        q_skip += 1
+                        continue
 
-                # Qualify the lead
-                quality = qualify_lead(subscribers, description)
+                    # Qualify the lead
+                    quality = qualify_lead(subscribers, description)
+                    
+                    raw_phone = extract_phone(description) or whatsapp
+                    from whatsapp_digest import pick_best_phone
+                    raw_phone, wa_norm, _wa_reason = pick_best_phone(listing_phones=[whatsapp, raw_phone])
+                    lead = {
+                        "Channel Name": channel_name,
+                        "Subscribers": subscribers,
+                        "Videos": video_count,
+                        "Country": country,
+                        "City": next((c for c in ["Islamabad", "Rawalpindi", "Lahore", "Karachi"] if c.casefold() in description.casefold()), ""),
+                        "Levels Taught": ", ".join(lvl for lvl in ["O level", "A level", "Matric", "FSc"] if lvl.casefold() in description.casefold()),
+                        "Phone": extract_phone(description),
+                        "raw_phone": raw_phone,
+                        "whatsapp_number": wa_norm or "",
+                        "Email": email,
+                        "Source URL": channel_url,
+                        "Email Source URL": channel_url if email else "",
+                        "WhatsApp": whatsapp,
+                        "Website": website,
+                        "Channel URL": channel_url,
+                        "Lead Quality": quality,
+                        "Has Contact Info": "Yes" if (email or whatsapp) else "No",
+                        "Description Snippet": description[:300].replace("\n", " "),
+                        "Found Via Query": query,
+                    }
+                    
+                    all_leads.append(lead)
+                    q_new += 1
                 
-                raw_phone = extract_phone(description) or whatsapp
-                from whatsapp_digest import pick_best_phone
-                raw_phone, wa_norm, _wa_reason = pick_best_phone(listing_phones=[whatsapp, raw_phone])
-                lead = {
-                    "Channel Name": channel_name,
-                    "Subscribers": subscribers,
-                    "Videos": video_count,
-                    "Country": country,
-                    "City": next((c for c in ["Islamabad", "Rawalpindi", "Lahore", "Karachi"] if c.casefold() in description.casefold()), ""),
-                    "Levels Taught": ", ".join(lvl for lvl in ["O level", "A level", "Matric", "FSc"] if lvl.casefold() in description.casefold()),
-                    "Phone": extract_phone(description),
-                    "raw_phone": raw_phone,
-                    "whatsapp_number": wa_norm or "",
-                    "Email": email,
-                    "Source URL": channel_url,
-                    "Email Source URL": channel_url if email else "",
-                    "WhatsApp": whatsapp,
-                    "Website": website,
-                    "Channel URL": channel_url,
-                    "Lead Quality": quality,
-                    "Has Contact Info": "Yes" if (email or whatsapp) else "No",
-                    "Description Snippet": description[:300].replace("\n", " "),
-                    "Found Via Query": query,
-                }
+                prog.update(current=qi, detail=f"{len(all_leads)} leads")
                 
-                all_leads.append(lead)
-                q_new += 1
-            
-            print(f"Searching: '{query}'... found {q_new} new, {q_dup} duplicates, {q_skip} skipped no contact")
-            
-            # Respect API rate limits
-            time.sleep(0.5)
-            
-        except Exception as e:
-            print(f"Search failed ({type(e).__name__}); continuing")
-            continue
+                # Respect API rate limits
+                time.sleep(0.5)
+                
+            except Exception as e:
+                print(f"YouTube search {qi}/{len(SEARCH_QUERIES)} failed ({type(e).__name__}); continuing")
+                continue
     
     # ============================================================
     # SAVE RESULTS
@@ -244,7 +250,9 @@ def scrape_youtube_leads():
         new_urls = set(df["Channel URL"].astype(str))
         kept = old[~old["Channel URL"].astype(str).isin(new_urls)]
         if len(kept):
-            df = pd.concat([df, kept], ignore_index=True)
+            frames = [f.dropna(axis=1, how="all") for f in (df, kept) if not f.empty]
+            if frames:
+                df = pd.concat(frames, ignore_index=True)
             print(f"Merged: kept {len(kept)} previous leads not found this run")
     df.to_excel(output_file, index=False)
     
@@ -266,7 +274,8 @@ def scrape_youtube_leads():
 # ============================================================
 if __name__ == "__main__":
     scrape_youtube_leads()
-    try:
-        input("Press Enter to exit...")
-    except EOFError:
-        pass
+    if not os.environ.get("MENTIS_PIPELINE") and sys.stdin.isatty():
+        try:
+            input("Press Enter to exit...")
+        except EOFError:
+            pass

@@ -17,6 +17,11 @@ import re
 import os
 import shutil
 import time
+import warnings
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
 import pandas as pd
 
 if sys.platform == "win32":
@@ -24,6 +29,7 @@ if sys.platform == "win32":
 
 from paths import (LEADS_FILE as SOURCE_FILE, MESSAGES_FILE, REVIEW_FILE, DRYRUN_FILE, BACKUP_DIR, CONFIG_FILE, CONFIG_DIR, DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, SEND_LOG_FILE)
 from lead_dedupe import identity_keys, own_addresses
+from progress import working
 
 OUTPUT_FILE = DRYRUN_FILE if "--fake" in sys.argv else REVIEW_FILE
 OVERRIDE_FILE = CONFIG_DIR / "lead_overrides.json"
@@ -139,31 +145,34 @@ def main():
     llm_limit = max(0, int(cfg.get("llm_unclear_limit", 10)))
     llm_attempts = 0
     overrides = _load_overrides()
-    for i, row in df.iterrows():
-        verdict, reason = _quality(row, cities)
-        if verdict == "?" and "--no-llm" not in sys.argv and llm_attempts < llm_limit:
-            llm_attempts += 1
-            try:
-                from llm_client import generate
-                snippet = str(row.get("Description Snippet", "") or "")[:800]
-                prompt = ("Classify whether this public lead is a Pakistani academy, coaching centre, or tutor teaching O level, A level, Matric, or FSc. Exclude IELTS-only, news, jobs, vloggers, foreign entities, and creators over 100000 subscribers. Reply only JSON with Relevant Y, N, or ? and a short reason.\n"
-                          f"Name: {str(row.get('Channel Name',''))[:120]}\nCountry: {row.get('Country','')}\nCity: {row.get('City','')}\nDescription: {snippet}")
-                response, _provider = generate(prompt)
-                match = re.search(r"\{.*?\}", response, re.S)
-                if match:
-                    result = json.loads(match.group(0))
-                    llm_verdict = str(result.get("Relevant", "?")).upper()
-                    if llm_verdict in {"Y", "N"}:
-                        verdict = llm_verdict
-                        reason = "AI review: " + str(result.get("reason", "unclear case"))[:180]
-            except Exception as exc:
-                print(f"AI quality fallback ({type(exc).__name__}) for row {i}")
-        override = overrides.get(str(row.get("Channel URL", "")).strip(), {})
-        if isinstance(override, dict) and str(override.get("Relevant", "")).upper() in {"Y", "N"}:
-            verdict = str(override["Relevant"]).upper()
-            reason = "Manual override" + (": " + str(override.get("reason", "")).strip() if override.get("reason") else "")
-        df.loc[i, "Relevant"] = verdict
-        df.loc[i, "Relevance Reason"] = reason
+    with working("Filtering leads", total=len(df)) as prog:
+        for i, row in df.iterrows():
+            prog.update(current=i + 1)
+            verdict, reason = _quality(row, cities)
+            if verdict == "?" and "--no-llm" not in sys.argv and llm_attempts < llm_limit:
+                llm_attempts += 1
+                prog.update(current=i + 1, detail=f"AI review {llm_attempts}/{llm_limit}")
+                try:
+                    from llm_client import generate
+                    snippet = str(row.get("Description Snippet", "") or "")[:800]
+                    prompt = ("Classify whether this public lead is a Pakistani academy, coaching centre, or tutor teaching O level, A level, Matric, or FSc. Exclude IELTS-only, news, jobs, vloggers, foreign entities, and creators over 100000 subscribers. Reply only JSON with Relevant Y, N, or ? and a short reason.\n"
+                              f"Name: {str(row.get('Channel Name',''))[:120]}\nCountry: {row.get('Country','')}\nCity: {row.get('City','')}\nDescription: {snippet}")
+                    response, _provider = generate(prompt)
+                    match = re.search(r"\{.*?\}", response, re.S)
+                    if match:
+                        result = json.loads(match.group(0))
+                        llm_verdict = str(result.get("Relevant", "?")).upper()
+                        if llm_verdict in {"Y", "N"}:
+                            verdict = llm_verdict
+                            reason = "AI review: " + str(result.get("reason", "unclear case"))[:180]
+                except Exception as exc:
+                    print(f"AI quality fallback ({type(exc).__name__}) for row {i}")
+            override = overrides.get(str(row.get("Channel URL", "")).strip(), {})
+            if isinstance(override, dict) and str(override.get("Relevant", "")).upper() in {"Y", "N"}:
+                verdict = str(override["Relevant"]).upper()
+                reason = "Manual override" + (": " + str(override.get("reason", "")).strip() if override.get("reason") else "")
+            df.loc[i, "Relevant"] = verdict
+            df.loc[i, "Relevance Reason"] = reason
 
     # --- Review flags -------------------------------------------------
     # Suspicious email spelling is held for manual review and never auto-corrected.

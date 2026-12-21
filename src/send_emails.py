@@ -22,6 +22,11 @@ import time
 import random
 import smtplib
 import ssl
+import warnings
+
+warnings.filterwarnings("ignore", category=FutureWarning)
+warnings.filterwarnings("ignore", category=DeprecationWarning)
+
 import pandas as pd
 from email.mime.text import MIMEText
 
@@ -290,11 +295,8 @@ def send_email(to_email, subject, body):
 
 
 def countdown(seconds):
-    for remaining in range(seconds, 0, -1):
-        mins, secs = divmod(remaining, 60)
-        print(f"\r   Next email in {mins:02d}:{secs:02d}", end="", flush=True)
-        time.sleep(1)
-    print("\r   Next email in 00:00", flush=True)
+    from progress import wait_with_countdown
+    wait_with_countdown(seconds, label="Next email")
 
 
 def write_whatsapp_only(df):
@@ -409,6 +411,7 @@ def main():
 
     sent_count = 0
     emailed_urls = []
+    from progress import working
     for i, row in enumerate(sendable, 1):
         name = str(row["Channel Name"]).strip()
         email = str(row["Email"]).strip()
@@ -418,7 +421,8 @@ def main():
         body = message + "\n\nIf you would rather not hear from me, just reply STOP and I will not email again."
 
         try:
-            send_email(recipient, subject, body)
+            with working(f"Sending email {i}/{len(sendable)}", detail=mode):
+                send_email(recipient, subject, body)
             log_line(name, "sent", f"{email} (delivered to {recipient})", mode=mode)
             sent_count += 1
             if live:
