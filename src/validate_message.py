@@ -97,8 +97,8 @@ def _word_limit_ok(message, is_whatsapp):
     return len(countable.split()) <= limit, limit
 
 
-def _extract_data_words(channel_name, description, niche):
-    blob = f"{channel_name} {description} {niche}".lower()
+def _extract_data_words(channel_name, description, niche, city="", levels_taught=""):
+    blob = f"{channel_name} {description} {niche} {city} {levels_taught}".lower()
     return blob
 
 
@@ -150,7 +150,24 @@ def _fragment(sentence):
     return False
 
 def _normalized_name(value):
-    return " ".join(re.findall(r"[a-z0-9]+", str(value).lower()))
+    return " ".join(re.findall(r"[a-z0-9]+", _cell_text(value).lower()))
+
+
+def _extra_lead_facts(city="", levels_taught=""):
+    facts = []
+    norm_city = _normalized_name(city)
+    if norm_city:
+        facts.append(norm_city)
+    raw_levels = _cell_text(levels_taught)
+    if raw_levels:
+        for chunk in re.split(r"[,;/|]+", raw_levels):
+            norm_chunk = _normalized_name(chunk)
+            if norm_chunk and norm_chunk not in facts:
+                facts.append(norm_chunk)
+            for token in norm_chunk.split():
+                if len(token) >= 3 and token not in ("level", "levels") and token not in facts:
+                    facts.append(token)
+    return facts
 
 
 def _sentences(text):
@@ -195,7 +212,7 @@ def _fact_in(fact, text):
 
 
 def validate_message(message, channel_name, description="", niche="",
-                     subscribers=0, is_whatsapp=False):
+                     subscribers=0, is_whatsapp=False, city="", levels_taught=""):
     """Returns (ok: bool, reasons: list[str])."""
     reasons = []
     text = message.strip()
@@ -259,11 +276,16 @@ def validate_message(message, channel_name, description="", niche="",
     # 2. Sentence one must carry a concrete fact from the description, not
     #    just the channel name. Skipped when the description has no usable
     #    fact at all (e.g. a non English description), since nothing can be
-    #    required that is not there.
+    #    required that is not there. When description is short or empty,
+    #    city or levels_taught also count as a valid fact.
     facts = _fact_tokens(channel_name, description)
+    extra_facts = _extra_lead_facts(city, levels_taught) if len(_cell_text(description)) < 120 else []
     if sents and facts:
         first_sentence = sents[0].lower()
-        if not any(_fact_in(f, first_sentence) for f in facts):
+        first_norm = _normalized_name(sents[0])
+        has_desc_fact = any(_fact_in(f, first_sentence) for f in facts)
+        has_extra_fact = any(re.search(rf"\b{re.escape(ef)}\b", first_norm) for ef in extra_facts)
+        if not (has_desc_fact or has_extra_fact):
             reasons.append("first sentence has no specific fact from the description")
 
     # 3. One sentence of value must sit immediately before the CTA.
@@ -273,21 +295,21 @@ def validate_message(message, channel_name, description="", niche="",
             reasons.append("no one sentence value line before the CTA")
 
     # Channel name must appear: full name, first word, or first two words.
-    blob = _extract_data_words(channel_name, description, niche)
-    lower = text.lower()
-    name_lower = channel_name.lower().strip()
-    name_words = [w for w in re.findall(r"\w+", name_lower) if w]
-    candidates = {name_lower}
+    blob = _extract_data_words(channel_name, description, niche, city, levels_taught)
+    norm_text = _normalized_name(text)
+    norm_name = _normalized_name(channel_name)
+    name_words = norm_name.split()
+    candidates = {norm_name} if norm_name else set()
     if name_words and len(name_words[0]) >= 4:
         candidates.add(name_words[0])
     if len(name_words) >= 2 and len(" ".join(name_words[:2])) >= 5:
         candidates.add(" ".join(name_words[:2]))
-    name_present = any(c in lower for c in candidates)
+    name_present = any(c in norm_text for c in candidates) if candidates else True
     if not name_present:
         reasons.append("does not mention the channel name")
 
     # Numbers must exist in lead data (subscribers count too)
-    data_blob = _extract_data_words(channel_name, description, niche)
+    data_blob = blob
     allowed_numbers = {str(subscribers), f"{subscribers:,}"} | NUMERIC_WHITELIST
     try:
         subs_int = int(subscribers)
@@ -363,6 +385,8 @@ def validate_from_row(row, message):
         str(row.get("Found Via Query", "")),
         row.get("Subscribers", 0) or 0,
         is_whatsapp,
+        city=_cell_text(row.get("City", "")),
+        levels_taught=_cell_text(row.get("Levels Taught", "")),
     )
 
 

@@ -171,25 +171,31 @@ class DigestBuilderAndDedupeTests(unittest.TestCase):
             },
         ])
 
-        ready, manual = wd.prepare_digest_leads(
-            df,
-            emailed_urls=[
-                "https://example.com/2",
-                "https://example.com/3",
-                "https://example.com/4",
-            ],
-            fake=True,
-        )
-        # Only leads emailed this run are included; Already Sent Academy excluded by dedupe.
-        self.assertEqual([r["name"] for r in ready], ["Emailed Academy"])
+        with patch.object(wd, "_load_blocked_identities", return_value=(set(), set())):
+            ready, manual = wd.prepare_digest_leads(
+                df,
+                emailed_urls=[
+                    "https://example.com/2",
+                    "https://example.com/3",
+                    "https://example.com/4",
+                ],
+                fake=True,
+            )
+        # Emailed this run comes first, followed by WhatsApp-only leads; Already Sent Academy excluded.
+        self.assertEqual([r["name"] for r in ready], ["Emailed Academy", "First Academy"])
+        self.assertEqual(ready[0]["section"], "emailed")
         self.assertEqual(ready[0]["email_status"], "Emailed this run")
+        self.assertEqual(ready[1]["section"], "whatsapp_only")
+        self.assertEqual(ready[1]["email_status"], "WhatsApp only")
         self.assertEqual([m["name"] for m in manual], ["Landline Academy"])
         self.assertEqual(manual[0]["raw_phone"], "051-2345678")
 
         html_out = wd.build_digest_html("21 Dec 2026", 1, ready, manual)
         self.assertIn("21 Dec 2026", html_out)
+        self.assertIn("Emailed this run", html_out)
+        self.assertIn("WhatsApp only", html_out)
         self.assertIn("Emailed Academy", html_out)
-        self.assertNotIn("First Academy", html_out)
+        self.assertIn("First Academy", html_out)
         self.assertIn("Open WhatsApp", html_out)
         self.assertIn("#25D366", html_out)
         self.assertIn("padding:12px 14px", html_out)
@@ -198,15 +204,17 @@ class DigestBuilderAndDedupeTests(unittest.TestCase):
         self.assertIn("https://wa.me/923334445566?text=", html_out)
 
         text_out = wd.build_digest_text("21 Dec 2026", 1, ready, manual)
+        self.assertIn("Emailed this run", text_out)
+        self.assertIn("WhatsApp only", text_out)
         self.assertIn("Emailed Academy", text_out)
-        self.assertNotIn("First Academy", text_out)
+        self.assertIn("First Academy", text_out)
         self.assertIn("https://wa.me/923334445566?text=", text_out)
         self.assertIn("051-2345678", text_out)
 
         self.assertEqual(wd.build_digest_subject("21 Dec 2026", 2), "WhatsApp links, 21 Dec 2026, 2 leads")
         self.assertEqual(wd.build_digest_subject("21 Dec 2026", 1), "WhatsApp links, 21 Dec 2026, 1 lead")
 
-    def test_digest_respects_whatsapp_digest_max_cap_and_current_run_only(self):
+    def test_digest_respects_whatsapp_digest_max_cap_and_two_sections(self):
         rows = []
         emailed_urls = []
         for i in range(20):
@@ -218,30 +226,172 @@ class DigestBuilderAndDedupeTests(unittest.TestCase):
                 "Relevant": "Y",
                 "Phone": f"030012345{i:02d}",
                 "WhatsApp": "",
+                "Email": f"a{i}@example.com" if i < 18 else "",
             })
             if i < 18:
                 emailed_urls.append(url)
         df = pd.DataFrame(rows)
 
-        # Default cap is 15 when WHATSAPP_DIGEST_MAX is not set.
-        with patch.dict("os.environ", {}, clear=False):
-            import os
-            os.environ.pop("WHATSAPP_DIGEST_MAX", None)
-            self.assertEqual(wd.get_digest_max(), 15)
-            ready, _manual = wd.prepare_digest_leads(df.copy(), emailed_urls=emailed_urls, fake=True)
-            self.assertEqual(len(ready), 15)
+        with patch.object(wd, "_load_blocked_identities", return_value=(set(), set())):
+            # Default cap is 10 when WHATSAPP_DIGEST_MAX is not set.
+            with patch.dict("os.environ", {}, clear=False):
+                import os
+                os.environ.pop("WHATSAPP_DIGEST_MAX", None)
+                self.assertEqual(wd.get_digest_max(), 10)
+                ready, _manual = wd.prepare_digest_leads(df.copy(), emailed_urls=emailed_urls, fake=True)
+                self.assertEqual(len(ready), 10)
 
-        # Custom WHATSAPP_DIGEST_MAX caps ready leads.
-        with patch.dict("os.environ", {"WHATSAPP_DIGEST_MAX": "3"}):
-            ready, _manual = wd.prepare_digest_leads(df.copy(), emailed_urls=emailed_urls, fake=True)
-            self.assertEqual(len(ready), 3)
-            self.assertEqual([r["name"] for r in ready], ["Academy 0", "Academy 1", "Academy 2"])
+            # Custom WHATSAPP_DIGEST_MAX caps ready leads.
+            with patch.dict("os.environ", {"WHATSAPP_DIGEST_MAX": "3"}):
+                ready, _manual = wd.prepare_digest_leads(df.copy(), emailed_urls=emailed_urls, fake=True)
+                self.assertEqual(len(ready), 3)
+                self.assertEqual([r["name"] for r in ready], ["Academy 0", "Academy 1", "Academy 2"])
 
-        # Leads not emailed in this run are never included.
-        with patch.dict("os.environ", {"WHATSAPP_DIGEST_MAX": "15"}):
-            ready, manual = wd.prepare_digest_leads(df.copy(), emailed_urls=[], fake=True)
-            self.assertEqual(ready, [])
-            self.assertEqual(manual, [])
+            # When emailed_urls is empty, WhatsApp-only leads (no usable email) are included.
+            with patch.dict("os.environ", {"WHATSAPP_DIGEST_MAX": "10"}):
+                ready, manual = wd.prepare_digest_leads(df.copy(), emailed_urls=[], fake=True)
+                self.assertEqual([r["name"] for r in ready], ["Academy 18", "Academy 19"])
+                self.assertEqual(manual, [])
+
+    def test_two_section_ordering_and_cap_of_10(self):
+        rows = [
+            {
+                "Channel Name": "Emailed One",
+                "Channel URL": "https://example.com/e1",
+                "City": "Lahore",
+                "Relevant": "Y",
+                "Email": "e1@example.com",
+                "Phone": "03001110001",
+                "Levels Taught": "O Level",
+                "Subscribers": 5000,
+            },
+            {
+                "Channel Name": "Emailed Two",
+                "Channel URL": "https://example.com/e2",
+                "City": "Karachi",
+                "Relevant": "Y",
+                "Email": "e2@example.com",
+                "Phone": "03001110002",
+                "Levels Taught": "Matric",
+                "Subscribers": 6000,
+            },
+            # WhatsApp-only: 2 target levels, PK city, smaller size -> should rank highest
+            {
+                "Channel Name": "WA Best Small",
+                "Channel URL": "https://example.com/wa1",
+                "City": "Lahore",
+                "Country": "PK",
+                "Relevant": "Y",
+                "Email": "",
+                "Phone": "03002220001",
+                "Levels Taught": "O Level, A Level",
+                "Subscribers": 200,
+            },
+            # WhatsApp-only: 2 target levels, PK city, larger size -> after WA Best Small
+            {
+                "Channel Name": "WA Best Large",
+                "Channel URL": "https://example.com/wa2",
+                "City": "Islamabad",
+                "Country": "PK",
+                "Relevant": "Y",
+                "Email": "",
+                "Phone": "03002220002",
+                "Levels Taught": "O Level, A Level",
+                "Subscribers": 8000,
+            },
+            # WhatsApp-only: 1 target level, non-PK city -> lower than PK city
+            {
+                "Channel Name": "WA NonPK",
+                "Channel URL": "https://example.com/wa3",
+                "City": "Dubai",
+                "Country": "",
+                "Relevant": "Y",
+                "Email": "",
+                "Phone": "03002220003",
+                "Levels Taught": "IGCSE",
+                "Subscribers": 100,
+            },
+        ]
+        # Add 7 more WhatsApp-only PK leads with 1 target level so total candidates > 10
+        for i in range(7):
+            rows.append({
+                "Channel Name": f"WA Mid {i}",
+                "Channel URL": f"https://example.com/wam{i}",
+                "City": "Karachi",
+                "Country": "PK",
+                "Relevant": "Y",
+                "Email": "",
+                "Phone": f"0300333000{i}",
+                "Levels Taught": "Matric",
+                "Subscribers": 300 + i * 100,
+            })
+
+        df = pd.DataFrame(rows)
+        with patch.object(wd, "_load_blocked_identities", return_value=(set(), set())):
+            ready, _manual = wd.prepare_digest_leads(
+                df,
+                emailed_urls=["https://example.com/e1", "https://example.com/e2"],
+                fake=True,
+                max_ready=10,
+            )
+
+        self.assertEqual(len(ready), 10)
+        self.assertEqual([r["name"] for r in ready[:4]], [
+            "Emailed One",
+            "Emailed Two",
+            "WA Best Small",
+            "WA Best Large",
+        ])
+        self.assertNotIn("WA NonPK", [r["name"] for r in ready])
+
+    def test_whatsapp_only_fallback_when_both_providers_fail(self):
+        from llm_client import ProviderUnavailable
+
+        df = pd.DataFrame([{
+            "Channel Name": "Fallback Coaching",
+            "Channel URL": "https://example.com/fb",
+            "City": "Lahore",
+            "Relevant": "Y",
+            "Email": "",
+            "Phone": "03001234567",
+            "Levels Taught": "O Level",
+        }])
+
+        def failing_llm(_prompt):
+            raise ProviderUnavailable("Both providers unavailable: gemini=429 quota, groq=timeout")
+
+        with patch.object(wd, "_load_blocked_identities", return_value=(set(), set())):
+            ready, manual = wd.prepare_digest_leads(df, emailed_urls=[], llm_fn=failing_llm, fake=False)
+
+        self.assertEqual(manual, [])
+        self.assertEqual(len(ready), 1)
+        self.assertEqual(ready[0]["name"], "Fallback Coaching")
+        self.assertEqual(ready[0]["provider"], "fallback")
+        self.assertTrue(ready[0]["whatsapp_link"].startswith("https://wa.me/923001234567?text="))
+
+    def test_send_digest_sends_when_zero_emailed_but_whatsapp_only_exists(self):
+        df = pd.DataFrame([{
+            "Channel Name": "WA Only Academy",
+            "Channel URL": "https://example.com/waonly",
+            "City": "Lahore",
+            "Relevant": "Y",
+            "Email": "",
+            "Phone": "03001234567",
+            "WhatsApp": "",
+        }])
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "review.xlsx"
+            df.to_excel(path, index=False)
+            with patch.object(wd, "_load_blocked_identities", return_value=(set(), set())), \
+                    patch.object(wd, "send_multipart_email") as smtp_mock:
+                ok = wd.send_whatsapp_digest(
+                    df, path, [], 0,
+                    "smtp.gmail.com", 465, "u", "p", "Sender", "s@example.com", fake=True
+                )
+            self.assertTrue(ok)
+            smtp_mock.assert_called_once()
+            self.assertEqual(df.at[0, "whatsapp_status"], wd.STATUS_LINK_SENT)
+            self.assertTrue(str(df.at[0, "whatsapp_link_sent_at"]).strip())
 
     def test_send_digest_failure_does_not_raise_or_mark_sent(self):
         df = pd.DataFrame([{

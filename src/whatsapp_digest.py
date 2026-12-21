@@ -9,6 +9,7 @@ Hard rules:
 - Digest failures are logged and never stop or roll back sent emails.
 """
 import html
+import json
 import os
 import re
 import smtplib
@@ -23,13 +24,22 @@ from urllib.parse import quote
 import pandas as pd
 from dotenv import load_dotenv
 
-from paths import ENV_FILE, LOG_DIR, ROOT
-from validate_message import DASH_CHARS
+from paths import (
+    ALREADY_CONTACTED_FILE,
+    CONFIG_FILE,
+    DO_NOT_CONTACT_FILE,
+    ENV_FILE,
+    LOG_DIR,
+    ROOT,
+    SEND_LOG_FILE,
+)
+from lead_dedupe import identity_keys, own_addresses
+from validate_message import DASH_CHARS, EMAIL_RE
 
 load_dotenv(ENV_FILE)
 
 DEFAULT_DIGEST_RECIPIENT = "asjadabbas008@gmail.com"
-DEFAULT_DIGEST_MAX = 15
+DEFAULT_DIGEST_MAX = 10
 OUTPUTS_DIR = ROOT / "outputs"
 PREVIEW_HTML_FILE = OUTPUTS_DIR / "whatsapp_digest_preview.html"
 DIGEST_LOG_FILE = LOG_DIR / "whatsapp_digest.log"
@@ -378,11 +388,55 @@ def _build_manual_rows_html(manual_leads):
     return "\n".join(rows)
 
 
+def _is_whatsapp_only_lead(lead):
+    section = _clean_cell(lead.get("section")).lower()
+    if section:
+        return section == "whatsapp_only"
+    return _clean_cell(lead.get("email_status")).lower().startswith("whatsapp")
+
+
+def _build_ready_table_html(leads):
+    rows = _build_ready_rows_html(leads)
+    return (
+        '<table width="100%" cellpadding="0" cellspacing="0" border="0" '
+        'style="width:100%;border-collapse:collapse;border:1px solid #e5e7eb;background-color:#ffffff;">'
+        '<thead><tr style="background-color:#f3f4f6;text-align:left;">'
+        '<th style="padding:10px 6px;font-size:12px;color:#374151;border-bottom:1px solid #d1d5db;">Number</th>'
+        '<th style="padding:10px 6px;font-size:12px;color:#374151;border-bottom:1px solid #d1d5db;">Academy</th>'
+        '<th style="padding:10px 6px;font-size:12px;color:#374151;border-bottom:1px solid #d1d5db;">City</th>'
+        '<th style="padding:10px 6px;font-size:12px;color:#374151;border-bottom:1px solid #d1d5db;">Email status</th>'
+        '<th style="padding:10px 6px;font-size:12px;color:#374151;border-bottom:1px solid #d1d5db;text-align:center;">Open WhatsApp</th>'
+        '</tr></thead>'
+        f'<tbody>{rows}</tbody></table>'
+    )
+
+
 def build_digest_html(run_date_str, emails_sent, ready_leads, manual_leads):
     """Build mobile-friendly inline-CSS HTML digest readable at 360px wide."""
     ready_count = len(ready_leads)
     manual_count = len(manual_leads)
-    ready_rows = _build_ready_rows_html(ready_leads)
+    emailed_ready = [r for r in ready_leads if not _is_whatsapp_only_lead(r)]
+    wa_only_ready = [r for r in ready_leads if _is_whatsapp_only_lead(r)]
+
+    sections_html = []
+    if emailed_ready:
+        sections_html.append(
+            f'<h2 style="font-size:16px;color:#111827;margin:18px 0 8px 0;">'
+            f'Emailed this run ({len(emailed_ready)})</h2>'
+            + _build_ready_table_html(emailed_ready)
+        )
+    if wa_only_ready:
+        sections_html.append(
+            f'<h2 style="font-size:16px;color:#111827;margin:18px 0 8px 0;">'
+            f'WhatsApp only ({len(wa_only_ready)})</h2>'
+            + _build_ready_table_html(wa_only_ready)
+        )
+    if not sections_html:
+        sections_html.append(
+            '<p style="font-size:13px;color:#6b7280;margin:12px 0;">'
+            'No ready WhatsApp links for this run.</p>'
+        )
+
     manual_section = ""
     if manual_leads:
         manual_rows = _build_manual_rows_html(manual_leads)
@@ -415,16 +469,7 @@ def build_digest_html(run_date_str, emails_sent, ready_leads, manual_leads):
         f'<strong>Emails sent:</strong> {int(emails_sent)} &nbsp;|&nbsp; '
         f'<strong>Links ready:</strong> {ready_count} &nbsp;|&nbsp; '
         f'<strong>Needs manual check:</strong> {manual_count}</p>'
-        '<table width="100%" cellpadding="0" cellspacing="0" border="0" '
-        'style="width:100%;border-collapse:collapse;border:1px solid #e5e7eb;background-color:#ffffff;">'
-        '<thead><tr style="background-color:#f3f4f6;text-align:left;">'
-        '<th style="padding:10px 6px;font-size:12px;color:#374151;border-bottom:1px solid #d1d5db;">Number</th>'
-        '<th style="padding:10px 6px;font-size:12px;color:#374151;border-bottom:1px solid #d1d5db;">Academy</th>'
-        '<th style="padding:10px 6px;font-size:12px;color:#374151;border-bottom:1px solid #d1d5db;">City</th>'
-        '<th style="padding:10px 6px;font-size:12px;color:#374151;border-bottom:1px solid #d1d5db;">Email status</th>'
-        '<th style="padding:10px 6px;font-size:12px;color:#374151;border-bottom:1px solid #d1d5db;text-align:center;">Open WhatsApp</th>'
-        '</tr></thead>'
-        f'<tbody>{ready_rows}</tbody></table>'
+        f'{"".join(sections_html)}'
         f'{manual_section}'
         '<p style="font-size:11px;color:#6b7280;margin:18px 0 0 0;line-height:1.4;">'
         'Tap a button to open WhatsApp with the message pretyped. Nothing is sent automatically.</p>'
@@ -432,15 +477,12 @@ def build_digest_html(run_date_str, emails_sent, ready_leads, manual_leads):
     )
 
 
-def build_digest_text(run_date_str, emails_sent, ready_leads, manual_leads):
-    """Build plain-text alternative listing name, number, and raw wa.me link."""
-    lines = [
-        f"Mentis AI WhatsApp Digest - {run_date_str}",
-        f"Emails sent: {int(emails_sent)} | Links ready: {len(ready_leads)} | Needs manual check: {len(manual_leads)}",
-        "=" * 60,
-        "",
-    ]
-    for idx, lead in enumerate(ready_leads, 1):
+def _append_ready_text_section(lines, title, leads):
+    if not leads:
+        return
+    lines.append(f"{title} ({len(leads)})")
+    lines.append("-" * 40)
+    for idx, lead in enumerate(leads, 1):
         lines.append(
             f"{idx}. {_clean_cell(lead.get('name'))} "
             f"({_clean_cell(lead.get('city')) or '—'}) | "
@@ -450,6 +492,21 @@ def build_digest_text(run_date_str, emails_sent, ready_leads, manual_leads):
         lines.append(f"   Message: {_clean_cell(lead.get('whatsapp_message'))}")
         lines.append(f"   Link: {_clean_cell(lead.get('whatsapp_link'))}")
         lines.append("")
+
+
+def build_digest_text(run_date_str, emails_sent, ready_leads, manual_leads):
+    """Build plain-text alternative listing name, number, and raw wa.me link."""
+    emailed_ready = [r for r in ready_leads if not _is_whatsapp_only_lead(r)]
+    wa_only_ready = [r for r in ready_leads if _is_whatsapp_only_lead(r)]
+
+    lines = [
+        f"Mentis AI WhatsApp Digest - {run_date_str}",
+        f"Emails sent: {int(emails_sent)} | Links ready: {len(ready_leads)} | Needs manual check: {len(manual_leads)}",
+        "=" * 60,
+        "",
+    ]
+    _append_ready_text_section(lines, "Emailed this run", emailed_ready)
+    _append_ready_text_section(lines, "WhatsApp only", wa_only_ready)
 
     if manual_leads:
         lines.append("Needs manual check")
@@ -465,20 +522,225 @@ def build_digest_text(run_date_str, emails_sent, ready_leads, manual_leads):
 
 
 # ---------------------------------------------------------------------------
-# 5. Prepare leads from DataFrame (with dedupe)
+# 5. Prepare leads from DataFrame (with dedupe & relevance ranking)
 # ---------------------------------------------------------------------------
+_TARGET_LEVEL_PATTERNS = (
+    re.compile(r"\bo\s*[- /]?\s*levels?\b|\bo\s*/\s*a\s*[- ]?\s*levels?\b", re.I),
+    re.compile(r"\ba\s*[- /]?\s*levels?\b|\bo\s*/\s*a\s*[- ]?\s*levels?\b", re.I),
+    re.compile(r"\bmatric(?:ulation)?\b", re.I),
+    re.compile(r"\bf\s*\.?\s*sc\.?\b|\bintermediate\b", re.I),
+    re.compile(r"\bcambridge\b|\bigcse\b", re.I),
+)
+
+_DEFAULT_PK_CITIES = {
+    "islamabad", "rawalpindi", "lahore", "karachi", "faisalabad", "multan",
+    "peshawar", "quetta", "sialkot", "gujranwala", "hyderabad", "bahawalpur",
+    "abbottabad", "sargodha", "gujrat", "mardan", "sukkur", "larkana", "pakistan",
+}
+
+
+def _load_pakistan_cities():
+    cities = set(_DEFAULT_PK_CITIES)
+    try:
+        cfg = json.loads(CONFIG_FILE.read_text(encoding="utf-8"))
+        for city in cfg.get("cities", ()):
+            c = _clean_cell(city).lower()
+            if c:
+                cities.add(c)
+    except (OSError, ValueError, TypeError):
+        pass
+    return cities
+
+
 def _already_sent_in_digest(row):
     status = _clean_cell(row.get("whatsapp_status")).lower()
     sent_at = _clean_cell(row.get("whatsapp_link_sent_at"))
     return status == STATUS_LINK_SENT or bool(sent_at)
 
 
+def _has_usable_email(row):
+    send_via = _clean_cell(row.get("Send Via")).lower()
+    if send_via in ("whatsapp", "whatsapp only", "whatsapp-only"):
+        return False
+    email = _clean_cell(row.get("Email"))
+    return bool(email and EMAIL_RE.match(email))
+
+
+def _has_uncleared_flag(row):
+    flag = _clean_cell(row.get("Review Flag")).upper()
+    manual_clear = _clean_cell(row.get("Manual Clear")).upper() == "Y"
+    return bool(flag and not manual_clear)
+
+
+def _add_phone_keys(keys, value):
+    text = _clean_cell(value)
+    if not text:
+        return
+    digits = re.sub(r"\D", "", text)
+    if len(digits) >= 7:
+        keys.add("phone:" + digits)
+    norm, _ = normalize_pakistani_phone(text)
+    if norm:
+        keys.add("phone:" + norm)
+
+
+def _row_identity_keys(row, norm_phone=None):
+    keys = set(identity_keys(row))
+    for field in ("WhatsApp", "whatsapp_number", "raw_phone"):
+        _add_phone_keys(keys, row.get(field))
+    if norm_phone:
+        keys.add("phone:" + norm_phone)
+    return keys
+
+
+def _load_blocked_identities():
+    """Load blocked keys & exact names from do_not_contact, already_contacted, and LIVE send_log."""
+    blocked_keys = set()
+    blocked_names = set()
+    ignored_addresses = own_addresses()
+    email_re = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Z]{2,}", re.I)
+    phone_re = re.compile(r"(?<!\d)(?:\+?\d[\d ()-]{7,}\d)(?!\d)")
+
+    for path in (DO_NOT_CONTACT_FILE, ALREADY_CONTACTED_FILE, SEND_LOG_FILE):
+        try:
+            lines = path.read_text(encoding="utf-8", errors="ignore").splitlines()
+        except OSError:
+            continue
+
+        is_send_log = (path == SEND_LOG_FILE)
+        for raw_line in lines:
+            line = raw_line.strip()
+            if not line or line.startswith("#"):
+                continue
+
+            if is_send_log:
+                parts = [p.strip() for p in line.split("|")]
+                if len(parts) < 4:
+                    continue
+                status = parts[2].lower()
+                mode_part = parts[3].lower()
+                if status != "sent" or "mode=live" not in mode_part:
+                    continue
+                lead_name = parts[1].strip()
+                if lead_name:
+                    blocked_names.add(lead_name.casefold())
+                    norm_name = re.sub(r"[^a-z0-9]", "", lead_name.casefold())
+                    if len(norm_name) >= 4:
+                        blocked_keys.add("name:" + norm_name)
+                search_text = parts[4] if len(parts) >= 5 else ""
+            else:
+                first = line.split("|", 1)[0].strip()
+                if first and not ("@" in first and first.casefold() in ignored_addresses):
+                    blocked_names.add(first.casefold())
+                    norm_name = re.sub(r"[^a-z0-9]", "", first.casefold())
+                    if len(norm_name) >= 4:
+                        blocked_keys.add("name:" + norm_name)
+                search_text = line
+
+            for raw_email in email_re.findall(search_text):
+                email = raw_email.casefold()
+                if email in ignored_addresses:
+                    continue
+                blocked_keys.update(identity_keys({"Email": email}))
+            for raw_phone in phone_re.findall(search_text):
+                _add_phone_keys(blocked_keys, raw_phone)
+
+    return blocked_keys, blocked_names
+
+
+def _is_blocked_by_history(row, row_keys, blocked_keys, blocked_names):
+    name = _clean_cell(row.get("Channel Name")).casefold()
+    email = _clean_cell(row.get("Email")).casefold()
+    if name and name in blocked_names:
+        return True
+    if email and email in blocked_names:
+        return True
+    return bool(row_keys & blocked_keys)
+
+
+def _resolve_row_phone(row):
+    raw_existing = _clean_cell(row.get("raw_phone"))
+    wa_existing = _clean_cell(row.get("whatsapp_number"))
+    site_candidates = [raw_existing] if raw_existing else []
+    listing_candidates = [row.get("WhatsApp"), row.get("Phone")]
+    if wa_existing:
+        norm, reason = normalize_pakistani_phone(wa_existing)
+        raw_phone = raw_existing or _clean_cell(row.get("WhatsApp")) or _clean_cell(row.get("Phone"))
+    else:
+        raw_phone, norm, reason = pick_best_phone(site_candidates, listing_candidates)
+    return raw_phone, norm, reason
+
+
+def _whatsapp_only_sort_key(row, idx, pk_cities):
+    level_text = " ".join(
+        _clean_cell(row.get(col))
+        for col in ("Levels Taught", "Relevance Reason", "Description Snippet", "Channel Name")
+    )
+    level_count = sum(1 for pat in _TARGET_LEVEL_PATTERNS if pat.search(level_text))
+
+    city = _clean_cell(row.get("City")).lower()
+    country = _clean_cell(row.get("Country")).lower()
+    city_in_pk = 1 if (city and (any(c in city for c in pk_cities) or country in ("pk", "pakistan"))) else 0
+
+    try:
+        raw_subs = row.get("Subscribers", 0)
+        subs = 0.0 if pd.isna(raw_subs) or str(raw_subs).strip() == "" else max(0.0, float(raw_subs))
+    except (TypeError, ValueError):
+        subs = 0.0
+
+    return (-level_count, -city_in_pk, subs, idx)
+
+
+def _build_ready_lead_entry(df, idx, row, norm, raw_phone, reason, email_status, section, llm_fn, fake):
+    name = _clean_cell(row.get("Channel Name"))
+    city = _clean_cell(row.get("City"))
+    df.at[idx, "whatsapp_number"] = norm
+    log_digest("phone_ok", f"{name} | {raw_phone!r} -> {norm} ({reason})")
+
+    existing_msg = _clean_cell(row.get("whatsapp_message"))
+    if existing_msg and validate_whatsapp_message(existing_msg)[0]:
+        wa_msg = existing_msg
+        provider = "saved"
+    else:
+        lead_dict = {
+            "channel_name": name,
+            "city": city,
+            "levels_taught": _clean_cell(row.get("Levels Taught")),
+        }
+        wa_msg, provider = generate_whatsapp_message(lead_dict, llm_fn=llm_fn, fake=fake)
+        df.at[idx, "whatsapp_message"] = wa_msg
+
+    df.at[idx, "whatsapp_status"] = STATUS_LINK_READY
+    wa_link = build_whatsapp_link(norm, wa_msg)
+    return {
+        "idx": idx,
+        "name": name,
+        "city": city,
+        "email_status": email_status,
+        "section": section,
+        "raw_phone": raw_phone,
+        "whatsapp_number": norm,
+        "whatsapp_message": wa_msg,
+        "whatsapp_link": wa_link,
+        "provider": provider,
+    }
+
+
 def prepare_digest_leads(df, emailed_urls=None, llm_fn=None, fake=False, max_ready=None):
     """Prepare ready and manual-check lead dicts from review DataFrame.
 
-    - Only includes leads emailed in the current run (Channel URL in emailed_urls).
-    - Leads already marked link_sent_in_digest are skipped (never resent).
-    - Ready links are capped by max_ready (defaults to WHATSAPP_DIGEST_MAX, 15).
+    Two sections:
+    1. Emailed this run: leads emailed in the current run (Channel URL in emailed_urls)
+       with a valid Pakistani mobile (invalid/missing mobiles go to manual_leads).
+    2. WhatsApp only: Relevant == Y, no usable email (empty or WhatsApp-only),
+       no un-cleared Review Flag, not in do_not_contact/already_contacted/LIVE send_log
+       or duplicate identities, and valid Pakistani mobile. Sorted by target level
+       match count, Pakistani city, and smaller Subscribers first.
+
+    - Leads already marked link_sent_in_digest (or non-empty whatsapp_link_sent_at)
+      are skipped.
+    - Total ready links across both sections is capped by max_ready
+      (defaults to WHATSAPP_DIGEST_MAX, 10).
     - Updates df columns (raw_phone, whatsapp_number, whatsapp_message,
       whatsapp_status) in place.
     """
@@ -486,7 +748,8 @@ def prepare_digest_leads(df, emailed_urls=None, llm_fn=None, fake=False, max_rea
     emailed_set = {_clean_cell(u) for u in (emailed_urls or ()) if _clean_cell(u)}
     cap = get_digest_max() if max_ready is None else max(0, int(max_ready))
 
-    ordered_indices = []
+    emailed_indices = []
+    emailed_idx_set = set()
     for idx, row in df.iterrows():
         if _clean_cell(row.get("Relevant")).upper() != "Y":
             continue
@@ -494,31 +757,20 @@ def prepare_digest_leads(df, emailed_urls=None, llm_fn=None, fake=False, max_rea
             continue
         url = _clean_cell(row.get("Channel URL"))
         if url and url in emailed_set:
-            ordered_indices.append(idx)
+            emailed_indices.append(idx)
+            emailed_idx_set.add(idx)
 
     ready_leads = []
     manual_leads = []
+    seen_keys = set()
+    seen_numbers = set()
 
-    for idx in ordered_indices:
+    for idx in emailed_indices:
         row = df.loc[idx]
         name = _clean_cell(row.get("Channel Name"))
         city = _clean_cell(row.get("City"))
         email_status = "Emailed this run"
-
-        raw_existing = _clean_cell(row.get("raw_phone"))
-        wa_existing = _clean_cell(row.get("whatsapp_number"))
-        site_candidates = [raw_existing] if raw_existing else []
-        listing_candidates = [
-            row.get("WhatsApp"),
-            row.get("Phone"),
-        ]
-        # Prefer existing valid normalized number, otherwise pick best from site/listing.
-        if wa_existing:
-            norm, reason = normalize_pakistani_phone(wa_existing)
-            raw_phone = raw_existing or _clean_cell(row.get("WhatsApp")) or _clean_cell(row.get("Phone"))
-        else:
-            raw_phone, norm, reason = pick_best_phone(site_candidates, listing_candidates)
-
+        raw_phone, norm, reason = _resolve_row_phone(row)
         df.at[idx, "raw_phone"] = raw_phone
 
         if not norm:
@@ -535,38 +787,64 @@ def prepare_digest_leads(df, emailed_urls=None, llm_fn=None, fake=False, max_rea
             })
             continue
 
+        seen_keys.update(_row_identity_keys(row, norm_phone=norm))
+        seen_numbers.add(norm)
+
         if len(ready_leads) >= cap:
             continue
 
-        df.at[idx, "whatsapp_number"] = norm
-        log_digest("phone_ok", f"{name} | {raw_phone!r} -> {norm} ({reason})")
+        ready_leads.append(
+            _build_ready_lead_entry(
+                df, idx, row, norm, raw_phone, reason,
+                email_status=email_status, section="emailed",
+                llm_fn=llm_fn, fake=fake,
+            )
+        )
 
-        existing_msg = _clean_cell(row.get("whatsapp_message"))
-        if existing_msg and validate_whatsapp_message(existing_msg)[0]:
-            wa_msg = existing_msg
-            provider = "saved"
-        else:
-            lead_dict = {
-                "channel_name": name,
-                "city": city,
-                "levels_taught": _clean_cell(row.get("Levels Taught")),
-            }
-            wa_msg, provider = generate_whatsapp_message(lead_dict, llm_fn=llm_fn, fake=fake)
-            df.at[idx, "whatsapp_message"] = wa_msg
+    if len(ready_leads) < cap:
+        blocked_keys, blocked_names = _load_blocked_identities()
+        pk_cities = _load_pakistan_cities()
+        wa_candidates = []
+        for idx, row in df.iterrows():
+            if idx in emailed_idx_set:
+                continue
+            if _clean_cell(row.get("Relevant")).upper() != "Y":
+                continue
+            if _already_sent_in_digest(row):
+                continue
+            if _has_usable_email(row):
+                continue
+            if _has_uncleared_flag(row):
+                continue
+            row_keys = _row_identity_keys(row)
+            if _is_blocked_by_history(row, row_keys, blocked_keys, blocked_names):
+                continue
+            wa_candidates.append((_whatsapp_only_sort_key(row, idx, pk_cities), idx))
 
-        df.at[idx, "whatsapp_status"] = STATUS_LINK_READY
-        wa_link = build_whatsapp_link(norm, wa_msg)
-        ready_leads.append({
-            "idx": idx,
-            "name": name,
-            "city": city,
-            "email_status": email_status,
-            "raw_phone": raw_phone,
-            "whatsapp_number": norm,
-            "whatsapp_message": wa_msg,
-            "whatsapp_link": wa_link,
-            "provider": provider,
-        })
+        wa_candidates.sort(key=lambda item: item[0])
+
+        for _sort_key, idx in wa_candidates:
+            if len(ready_leads) >= cap:
+                break
+            row = df.loc[idx]
+            raw_phone, norm, reason = _resolve_row_phone(row)
+            if not norm:
+                continue
+            row_keys = _row_identity_keys(row, norm_phone=norm)
+            if norm in seen_numbers or (row_keys & seen_keys) or (row_keys & blocked_keys):
+                continue
+
+            df.at[idx, "raw_phone"] = raw_phone
+            seen_keys.update(row_keys)
+            seen_numbers.add(norm)
+
+            ready_leads.append(
+                _build_ready_lead_entry(
+                    df, idx, row, norm, raw_phone, reason,
+                    email_status="WhatsApp only", section="whatsapp_only",
+                    llm_fn=llm_fn, fake=fake,
+                )
+            )
 
     return ready_leads, manual_leads
 
@@ -683,11 +961,17 @@ def preview_digest(review_path=None, emailed_urls=None, emails_sent=0, output_pa
     print(f"Ready links: {len(ready_leads)} | Needs manual check: {len(manual_leads)}")
     print(f"HTML preview written to: {out}")
     print("-" * 60)
-    for idx, lead in enumerate(ready_leads, 1):
-        print(f"{idx}. {lead['name']} ({lead['city'] or '—'})")
-        print(f"   Number : {lead['whatsapp_number']}")
-        print(f"   Message: {lead['whatsapp_message']}")
-        print(f"   Link   : {lead['whatsapp_link']}")
+    emailed_ready = [r for r in ready_leads if not _is_whatsapp_only_lead(r)]
+    wa_only_ready = [r for r in ready_leads if _is_whatsapp_only_lead(r)]
+    for title, group in (("Emailed this run", emailed_ready), ("WhatsApp only", wa_only_ready)):
+        if not group:
+            continue
+        print(f"{title} ({len(group)}):")
+        for idx, lead in enumerate(group, 1):
+            print(f"{idx}. {lead['name']} ({lead['city'] or '—'})")
+            print(f"   Number : {lead['whatsapp_number']}")
+            print(f"   Message: {lead['whatsapp_message']}")
+            print(f"   Link   : {lead['whatsapp_link']}")
     if manual_leads:
         print("-" * 60)
         print(f"Needs manual check ({len(manual_leads)}):")

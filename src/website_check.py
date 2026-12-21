@@ -5,7 +5,7 @@ from html import unescape
 from urllib.parse import urljoin,urlparse
 import requests
 import pandas as pd
-from paths import LEADS_FILE, LOG_DIR, CONFIG_FILE, BACKUP_DIR
+from paths import LEADS_FILE, REVIEW_FILE, LOG_DIR, CONFIG_FILE, BACKUP_DIR
 
 TIMEOUT=10
 EMAIL_RE=re.compile(r"[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}",re.I)
@@ -80,16 +80,28 @@ def main():
         cfg=json.loads(CONFIG_FILE.read_text(encoding="utf-8"));cities=cfg.get("cities",[]);limit=int(cfg.get("website_enrichment_limit",25))
     except (OSError,json.JSONDecodeError):cities=[];limit=25
     checked=skipped=0; now=datetime.now(timezone.utc)
+    relevant_urls=set()
+    if REVIEW_FILE.exists():
+        try:
+            rev=pd.read_excel(REVIEW_FILE).fillna("")
+            if "Channel URL" in rev and "Relevant" in rev:
+                relevant_urls={str(u).strip() for u,r in zip(rev["Channel URL"],rev["Relevant"]) if str(r).strip().upper()=="Y" and str(u).strip()}
+        except Exception:pass
+    candidates=[]
     for i,row in df.iterrows():
-        if checked>=limit:break
         site=str(row.get("Website","") or "").strip()
         if not site or site.lower().startswith(("https://whatsapp.com","https://chat.whatsapp.com","https://wa.me","https://t.me")):
             skipped+=1;continue
         stamp=str(row.get("Website Checked At","") or "").strip()
         if stamp:
-            try:
-                if (now-datetime.fromisoformat(stamp)).days<30:continue
-            except ValueError:pass
+            continue
+        is_rel=str(row.get("Relevant","") or "").strip().upper()=="Y" or str(row.get("Channel URL","") or "").strip() in relevant_urls
+        no_email=not str(row.get("Email","") or "").strip()
+        candidates.append((0 if is_rel else 1,0 if no_email else 1,i,site))
+    candidates.sort(key=lambda item:(item[0],item[1],item[2]))
+    for _rel_rank,_email_rank,i,site in candidates:
+        if checked>=limit:break
+        row=df.loc[i]
         if not site.startswith(("http://","https://")):site="https://"+site
         details=extract_contact_details(site,cities)
         if not str(row.get("Email","") or "").strip() and details["email"]:

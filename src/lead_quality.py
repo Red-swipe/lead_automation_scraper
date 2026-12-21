@@ -30,11 +30,15 @@ OVERRIDE_FILE = CONFIG_DIR / "lead_overrides.json"
 LEVEL_PATTERNS = (("O/A Level", r"\bo\s*/\s*a\s*[- ]?\s*levels?\b"),
                   ("O Level", r"\bo\s*[- ]?\s*levels?\b"),
                   ("A Level", r"\ba\s*[- /]?\s*levels?\b"),
+                  ("IGCSE", r"\bigcse\b"),
+                  ("CAIE", r"\bcaie\b"),
                   ("Matric", r"\bmatric(?:ulation)?\b"),
                   ("FSc", r"\bf\s*\.?\s*sc\.?\b"),
                   ("Intermediate", r"\bintermediate\b"),
                   ("Cambridge", r"\bcambridge\b"))
-EXCLUDE_TERMS = ("ielts", "news", "jobs", "job updates", "vlog", "vlogger", "scholarships", "giveaway")
+TARGET_LEVEL_LABELS = {"O/A Level", "O Level", "A Level", "IGCSE", "CAIE", "Matric", "FSc", "Cambridge"}
+TEST_PREP_EXCLUDE_RE = re.compile(r"\b(?:ielts|pte|oet|sat)\b", re.I)
+EXCLUDE_TERMS = ("news", "jobs", "job updates", "vlog", "vlogger", "scholarships", "giveaway")
 
 def _text(row, *columns):
     return " ".join("" if pd.isna(row.get(c)) else str(row.get(c, ""))
@@ -48,7 +52,11 @@ def _quality(row, cities):
         subscribers = 0
     if subscribers > 100000:
         return "N", "Creator exceeds 100,000 subscribers"
+    level_hits = [label for label, pattern in LEVEL_PATTERNS if re.search(pattern, text, re.I)]
+    has_target_level = any(label in TARGET_LEVEL_LABELS for label in level_hits)
     if any(term in text for term in EXCLUDE_TERMS):
+        return "N", "Excluded content category"
+    if TEST_PREP_EXCLUDE_RE.search(text) and not has_target_level:
         return "N", "Excluded content category"
     country_value = row.get("Country", "")
     country = "" if pd.isna(country_value) else str(country_value).strip().casefold()
@@ -56,7 +64,6 @@ def _quality(row, cities):
         return "N", "Outside Pakistan target market"
     if any(x in text for x in ("india", "indian", "bangladesh", "bangladeshi")):
         return "N", "Foreign channel or business"
-    level_hits = [label for label, pattern in LEVEL_PATTERNS if re.search(pattern, text, re.I)]
     location_hits = [str(city) for city in cities if re.search(
         r"(?<![a-z])" + re.escape(str(city)) + r"(?![a-z])", text, re.I)]
     pakistan = bool(location_hits) and country in {"pk", "pakistan", ""}

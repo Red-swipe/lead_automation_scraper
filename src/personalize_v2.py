@@ -48,8 +48,8 @@ BACKUP_LATEST = REVIEW_BACKUP
 LOG_FILE = PERSONALIZE_LOG_FILE
 
 MAX_PER_RUN = 10          # cap per run, configurable
-BACKOFF_BASE = 5          # seconds, 5xx only
-MAX_5XX_ATTEMPTS = 3
+BACKOFF_BASE = 2          # seconds, transient retries (2s, 4s)
+MAX_TRANSIENT_ATTEMPTS = 3
 REQUEST_TIMEOUT = 60
 
 DRY_RUN_FAKE = "--fake" in sys.argv
@@ -91,6 +91,40 @@ def is_daily_quota_429(err_text):
 def is_5xx(err_text):
     t = str(err_text)
     return any(code in t for code in ("500", "503", "504", "Deadline", "Internal", "Unavailable"))
+
+def _error_category(text):
+    t = str(text).lower()
+    if any(x in t for x in ("rate limit", "rate_limit", "too many requests")):
+        return "rate limit"
+    if any(x in t for x in ("quota", "resource_exhausted", "resourceexhausted", "429")):
+        return "quota"
+    if any(x in t for x in ("401", "403", "invalid or expired key", "api key", "key missing", "unauthorized", "forbidden", "auth")):
+        return "auth"
+    if any(x in t for x in ("timeout", "timed out", "deadline", "readtimeout", "connecttimeout")):
+        return "timeout"
+    if any(x in t for x in ("500", "502", "503", "504", "unavailable", "internal")):
+        return "server/5xx"
+    if any(x in t for x in ("connection", "network", "dns", "ssl")):
+        return "network"
+    return "error"
+
+def _describe_provider_failure(err):
+    s = str(err or "")
+    if "Both providers unavailable:" in s:
+        detail = s.split("Both providers unavailable:", 1)[1].strip()
+        parts = []
+        for chunk in detail.split(";"):
+            chunk = chunk.strip()
+            if not chunk:
+                continue
+            if ":" in chunk:
+                prov, msg = chunk.split(":", 1)
+                parts.append(f"{prov.strip()} ({_error_category(msg)})")
+            else:
+                parts.append(_error_category(chunk))
+        if parts:
+            return "both providers unavailable: " + ", ".join(parts)
+    return f"{type(err).__name__} ({_error_category(s)})"
 
 # ---------------- generation ----------------
 def real_generate(prompt):
@@ -378,7 +412,7 @@ def main():
         message = None
         provider_for_message = "fake"
         best = None  # (ok, reasons, message, prompt)
-        for attempt in range(1, MAX_5XX_ATTEMPTS + 1):
+        for attempt in range(1, MAX_TRANSIENT_ATTEMPTS + 1):
             try:
                 if DRY_RUN_FAKE:
                     message = fake_generate(prompt, fake_state, lead)
@@ -388,20 +422,26 @@ def main():
                 break
             except Exception as e:
                 err = str(e)
-                if isinstance(e, ProviderUnavailable) and err.startswith("Both providers unavailable:"):
-                    log_line(url, name, "skipped", "both providers unavailable")
-                    print("\nGenerated message failed validation; details omitted.")
-                    return finalize(1)
-                if is_daily_quota_429(err):
-                    log_line(url, name, "skipped", "quota exhausted, run stopped")
-                    print("\nProvider exhausted; failover will continue where available.")
-                    message = None
-                    break
-                if is_5xx(err) and attempt < MAX_5XX_ATTEMPTS:
+                is_transient = isinstance(e, ProviderUnavailable) or is_5xx(err)
+                if is_transient and attempt < MAX_TRANSIENT_ATTEMPTS:
                     delay = BACKOFF_BASE * (2 ** (attempt - 1))
-                    print(f"   [5xx] attempt {attempt}/{MAX_5XX_ATTEMPTS} failed, backing off {delay}s")
+                    print(f"   [retry {attempt}/{MAX_TRANSIENT_ATTEMPTS - 1}] transient failure, backing off {delay}s")
                     time.sleep(delay)
                     continue
+                if isinstance(e, ProviderUnavailable):
+                    summary = _describe_provider_failure(e)
+                    log_line(url, name, "skipped", summary)
+                    print(f"   [skipped] {summary}")
+                    failed_rows.append((url, name, summary))
+                    message = None
+                    break
+                if is_daily_quota_429(err):
+                    summary = f"quota ({type(e).__name__})"
+                    log_line(url, name, "skipped", summary)
+                    print(f"   [skipped] {summary}")
+                    failed_rows.append((url, name, summary))
+                    message = None
+                    break
                 log_line(url, name, "failed", type(e).__name__)
                 print(f"   [failed] {type(e).__name__}")
                 failed_rows.append((url, name, type(e).__name__))
@@ -428,11 +468,11 @@ def main():
                 message = real_generate(retry_prompt) if not DRY_RUN_FAKE else fake_generate(retry_prompt, fake_state, lead)
                 provider_for_message = LAST_PROVIDER if not DRY_RUN_FAKE else "fake"
             except Exception as e:
-                err = str(e)
-                if isinstance(e, ProviderUnavailable) and err.startswith("Both providers unavailable:"):
-                    log_line(url, name, "skipped", "both providers unavailable")
-                    print("\nGenerated message failed validation; details omitted.")
-                    return finalize(1)
+                if isinstance(e, ProviderUnavailable):
+                    summary = _describe_provider_failure(e)
+                    log_line(url, name, "regen-skipped", summary)
+                    print(f"   [regen skipped: {summary}]")
+                    break
                 print(f"   [regen failed: {type(e).__name__}]")
                 break
             message = normalize_terms(message)

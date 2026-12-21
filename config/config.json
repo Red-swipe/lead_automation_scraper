@@ -53,6 +53,6 @@
     "Matric academy and coaching centre in Karachi",
     "FSc academy and coaching centre in Karachi"
   ],
-  "website_enrichment_limit": 15,
+  "website_enrichment_limit": 50,
   "llm_unclear_limit": 10
 }

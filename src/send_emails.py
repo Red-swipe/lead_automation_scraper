@@ -311,6 +311,25 @@ def write_whatsapp_only(df):
     return len(wa)
 
 
+def _run_whatsapp_digest(df, review_file, emailed_urls, sent_count):
+    try:
+        from whatsapp_digest import send_whatsapp_digest
+        send_whatsapp_digest(
+            df=df,
+            review_path=review_file,
+            emailed_urls=emailed_urls,
+            emails_sent=sent_count,
+            smtp_host=SMTP_HOST,
+            smtp_port=SMTP_PORT,
+            smtp_login=SMTP_LOGIN,
+            smtp_password=SMTP_PASSWORD,
+            sender_name=SENDER_NAME,
+            sender_email=SENDER_EMAIL,
+        )
+    except Exception as exc:
+        print(f"[whatsapp-digest] Error (run still succeeded): {type(exc).__name__}: {exc}")
+
+
 def main():
     cfg = load_config()
     daily_cap = max(0, min(MAX_DAILY_SENDS, int(cfg.get("daily_cap", 5))))
@@ -358,10 +377,13 @@ def main():
 
     if not batch:
         print("\nNo eligible emails to send right now.")
+        if live:
+            _run_whatsapp_digest(df, review_file, [], 0)
         return 0
 
     if live and remaining_cap <= 0:
         print(f"\nDaily cap reached ({sent_today}/{daily_cap} LIVE sends today). Nothing sent.")
+        _run_whatsapp_digest(df, review_file, [], 0)
         return 0
 
     if live:
@@ -417,22 +439,7 @@ def main():
             countdown(delay)
 
     if mode == "LIVE":
-        try:
-            from whatsapp_digest import send_whatsapp_digest
-            send_whatsapp_digest(
-                df=df,
-                review_path=review_file,
-                emailed_urls=emailed_urls,
-                emails_sent=sent_count,
-                smtp_host=SMTP_HOST,
-                smtp_port=SMTP_PORT,
-                smtp_login=SMTP_LOGIN,
-                smtp_password=SMTP_PASSWORD,
-                sender_name=SENDER_NAME,
-                sender_email=SENDER_EMAIL,
-            )
-        except Exception as exc:
-            print(f"[whatsapp-digest] Error (run still succeeded): {type(exc).__name__}: {exc}")
+        _run_whatsapp_digest(df, review_file, emailed_urls, sent_count)
 
     print("\n" + "=" * 60)
     print(f"DONE - {sent_count} email(s) sent this run in {mode} mode.")

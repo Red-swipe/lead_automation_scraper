@@ -98,15 +98,26 @@ Pakistani mobile lead gets a tappable green `Open WhatsApp` button using a
 WhatsApp.
 
 - New env variables: `WHATSAPP_DIGEST_RECIPIENT` (defaults to
-  `asjadabbas008@gmail.com` when omitted) and `WHATSAPP_DIGEST_MAX` (caps how
-  many leads appear in a digest, defaults to `15`).
-- Only leads emailed in the current run are included in the digest.
+  `asjadabbas008@gmail.com` when omitted) and `WHATSAPP_DIGEST_MAX` (caps total
+  ready links across both sections in a digest, defaults to `10`).
+- Each digest has two ready sections: **Emailed this run** (leads emailed in
+  that run with a valid Pakistani mobile) and **WhatsApp only** (qualified
+  `Relevant == Y` leads with no usable email, passing quality, dedupe,
+  `do_not_contact.txt`, `already_contacted.txt`, LIVE `send_log.txt`, and
+  review-flag checks, sorted by target level match, Pakistani city, and
+  smaller subscriber count first).
+- WhatsApp-only messages are generated directly via `generate_whatsapp_message`
+  with its validation, retry, and safe fallback template (never depending on
+  `Outreach Message`, and never dropped if LLM providers fail).
+- The digest is sent in LIVE mode whenever at least 1 ready link exists across
+  either section, even if 0 emails were sent in that run.
 - Tracking columns added safely to the review workbook: `raw_phone`,
   `whatsapp_number`, `whatsapp_message`, `whatsapp_link_sent_at`, and
   `whatsapp_status` (`link_ready`, `link_sent_in_digest`, `no_whatsapp`).
-- Leads already marked `link_sent_in_digest` are never resent in a later digest.
-- Invalid or landline numbers appear in a separate **Needs manual check** table
-  with their raw number and no WhatsApp link.
+- Leads already marked `link_sent_in_digest` (or with `whatsapp_link_sent_at`
+  set) are never resent in a later digest.
+- Invalid or landline numbers for emailed-this-run leads appear in a separate
+  **Needs manual check** table with their raw number and no WhatsApp link.
 - Digest failures are logged to `data/logs/whatsapp_digest.log` and never stop
   or roll back sent emails.
 
